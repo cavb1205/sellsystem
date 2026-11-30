@@ -611,7 +611,7 @@ def _vencidos(tienda, fecha):
     ``dias_sin_abonar`` se mide como en ``_sin_abonar`` para diario: días completos desde el
     último abono real (sin renovaciones ni visitas) o desde la venta. ``posible_perdida`` =
     ``VENCIDO_SIN_ABONAR_DIAS`` o más; ``entro_hoy_a_posible_perdida`` marca el día en que llega
-    a ese umbral (o el día en que vence si ya lo tenía), para avisar una sola vez.
+    a ese umbral (o el día en que vence si ya lo tenía): un aviso por episodio sin abonar.
     """
     reales = Q(recaudo__valor_recaudo__gt=0, recaudo__es_renovacion=False, recaudo__fecha_recaudo__lte=fecha)
     ventas = _activos_al(tienda, fecha).filter(fecha_vencimiento__lt=fecha) \

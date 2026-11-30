@@ -680,7 +680,7 @@ class InformeTests(TestCase):
         Utilidad.objects.create(fecha=DIA - timedelta(days=2), valor=2000, trabajador=self.perfil, tienda=self.ruta)
         r = self.rentabilidad()['retiro']
         self.assertEqual((r['sugerido'], r['cupo_acumulado'], r['semanas_para_recuperar_cupo']), (0, 800 - 2300, 15))
-        self.assertIn(r['motivo'], ('ya_se_retiro_el_cupo', 'se_esta_descapitalizando'))
+        self.assertEqual(r['motivo'], 'ya_se_retiro_el_cupo', 'la cartera no cayó más de 10 %: no es descapitalización')
         for k in range(4):
             self.gasto(500, tipo='Arriendo', fecha=DIA - timedelta(weeks=k))
         r = self.rentabilidad()['retiro']

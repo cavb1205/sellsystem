@@ -78,7 +78,8 @@ INTERPRETACION = (
     '− capital perdido declarado; sin aportes, retiros ni cuadres de caja. cupo = pct × utilidad_8_semanas − '
     'retirado_8_semanas (pct: 75 % madura, 50 % en crecimiento, 0 si la utilidad operativa de 4 semanas no es '
     'positiva). sugerido = min(cupo, caja − 5 % del saldo), nunca negativo; 0 si el capital en cartera cayó '
-    'más de 10 % en 4 semanas y se retiró más de lo ganado en 8.')
+    'más de 10 % en 4 semanas y se retiró más de lo ganado en 8 (ese freno solo cambia el motivo: con cupo negativo ya es 0). '
+    'semanas_para_recuperar_cupo es una estimación lineal: suele liberarse antes, porque los retiros viejos salen de la ventana de 8 semanas.')
 
 
 def _pct(a, b):
