@@ -49,7 +49,9 @@ INTERPRETACION_DUPLICADOS = (
     'Grupos de créditos activos que parecen de la misma persona, solo entre tus rutas. motivos: mismo_cliente '
     '(el mismo cliente con 2+ créditos activos; no cuenta el original de una renovación), mismo_documento o '
     'mismo_telefono (registrados como clientes distintos, casi siempre en otra ruta) y mismo_nombre (nombre '
-    'completo igual en otra ruta). confianza: alta, media o baja según el motivo más fuerte. Son señales para '
+    'completo igual en otra ruta). confianza: alta, media o baja según el motivo más fuerte del grupo; un grupo une '
+    'créditos en cadena, así que vinculos dice qué une a cada par (un crédito unido solo por nombre es evidencia '
+    'baja aunque el grupo sea alta). Son señales para '
     'revisar, no pruebas. Documento y teléfono no se muestran.')
 
 
@@ -61,7 +63,7 @@ def _entero(params, nombre):
     valor = (params.get(nombre) or '').strip()
     if not valor:
         return None
-    if not valor.isdigit():
+    if not valor.isdecimal() or not valor.isascii():
         raise ParametroInvalido(f'{nombre} debe ser un número entero.')
     return int(valor)
 
@@ -231,7 +233,8 @@ def duplicados(request):
     grupos, motivos = _Grupos(), defaultdict(set)
     for motivo, valores in claves.items():
         for ids in valores.values():
-            if len(ids) < 2 or len(ids) > MAX_POR_CLAVE:
+            # El tope de relleno no aplica a mismo_cliente: muchos créditos activos es la señal más fuerte.
+            if len(ids) < 2 or (motivo != 'mismo_cliente' and len(ids) > MAX_POR_CLAVE):
                 continue
             clientes_distintos = {creditos[i][0].cliente_id for i in ids}
             rutas_distintas = {creditos[i][1].id for i in ids}
@@ -252,7 +255,9 @@ def duplicados(request):
             por_raiz[grupos.raiz(i)].add(i)
     resultado = []
     for ids in por_raiz.values():
-        del_grupo = sorted({m for clave, ms in motivos.items() if clave & ids for m in ms})
+        vinculos = sorted(({'motivo': m, 'venta_ids': sorted(clave)} for clave, ms in motivos.items()
+                           if clave & ids for m in ms), key=lambda x: (x['motivo'], x['venta_ids']))
+        del_grupo = sorted({x['motivo'] for x in vinculos})
         filas = sorted((_fila(creditos[i][0], creditos[i][1], creditos[i][2]) for i in ids),
                        key=lambda f: (f['ruta'], f['fecha_venta'] or ''))
         rutas = sorted({f['ruta'] for f in filas})
@@ -261,7 +266,7 @@ def duplicados(request):
         confianza = 'alta' if {'mismo_cliente', 'mismo_documento'} & set(del_grupo) else \
             'media' if 'mismo_telefono' in del_grupo else 'baja'
         resultado.append({'confianza': confianza, 'motivos': del_grupo, 'rutas': rutas,
-                          'en_varias_rutas': len(rutas) > 1, 'creditos': filas})
+                          'en_varias_rutas': len(rutas) > 1, 'vinculos': vinculos, 'creditos': filas})
     peso = {'alta': 0, 'media': 1, 'baja': 2}
     resultado.sort(key=lambda g: (peso[g['confianza']], -len(g['creditos']), g['creditos'][0]['cliente']))
     return Response({'interpretacion': INTERPRETACION_DUPLICADOS, 'total': len(resultado),

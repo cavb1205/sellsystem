@@ -79,7 +79,7 @@ class ClientesTests(TestCase):
         self.assertEqual(ids(self.clientes(ruta='Ruta B', sin_primer_abono=1)), [])
 
     def test_parametros_invalidos_dan_400(self):
-        for params in ({'dias_min': 'x'}, {'dias_min': '-1'}, {'saldo_min': 'abc'}, {'saldo_min': '-5'},
+        for params in ({'dias_min': 'x'}, {'dias_min': '²'}, {'dias_min': '-1'}, {'saldo_min': 'abc'}, {'saldo_min': '-5'},
                        {'saldo_min': 'NaN'}, {'orden': 'drop'}, {'estado': 'todos'}, {'plazo': 'Anual'}):
             self.assertIn('error', self.clientes(status=400, **params), params)
 
@@ -123,6 +123,8 @@ class ClientesTests(TestCase):
         grupos = {frozenset(f['venta_id'] for f in g['creditos']): g for g in datos['grupos']}
         self.assertEqual(grupos[frozenset({doble_1.id, doble_2.id})]['motivos'], ['mismo_cliente'])
         self.assertEqual(grupos[frozenset({doble_1.id, doble_2.id})]['confianza'], 'alta')
+        self.assertEqual(grupos[frozenset({doble_1.id, doble_2.id})]['vinculos'],
+                         [{'motivo': 'mismo_cliente', 'venta_ids': sorted([doble_1.id, doble_2.id])}])
         g = grupos[frozenset({doc_a.id, doc_b.id})]
         self.assertEqual((g['motivos'], g['confianza'], g['en_varias_rutas']), (['mismo_documento'], 'alta', True))
         todos = {i for ids in grupos for i in ids}
@@ -171,3 +173,9 @@ class ClientesTests(TestCase):
             v = self.nueva_venta(fecha=DIA - timedelta(days=k + 2))
             self.nuevo_recaudo(v, DIA - timedelta(days=1))
         self.assertEqual(contar(), pocas, 'sin consultas por crédito')
+
+    def test_cliente_con_muchos_creditos_activos_no_se_pierde(self):
+        x = self.cliente_en(self.ruta, 'Rosa Pérez', '11111222-3', telefono='956781234')
+        ids = {self.credito(x, fecha=date(2026, 9, k + 1)).id for k in range(6)}
+        grupo = next(g for g in self.duplicados()['grupos'] if g['motivos'] == ['mismo_cliente'])
+        self.assertEqual({f['venta_id'] for f in grupo['creditos']}, ids)
