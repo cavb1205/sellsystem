@@ -686,6 +686,14 @@ class InformeTests(TestCase):
         r = self.rentabilidad()['retiro']
         self.assertEqual((r['sugerido'], r['pct_de_la_utilidad'], r['motivo']), (0, 0, 'ruta_sin_utilidad'))
 
+    def test_sin_retiro_si_un_extraordinario_se_comio_la_utilidad(self):
+        self.ruta_que_gana_200_por_semana()
+        self.caja_al(datetime(2026, 10, 9, 12, tzinfo=CHILE), 100000)
+        self.gasto(5000, tipo='Gastos Varios', fecha=DIA - timedelta(weeks=6), comentario='compra carro')
+        r = self.rentabilidad()['retiro']
+        self.assertEqual((r['utilidad_8_semanas'], r['cupo_acumulado'], r['sugerido'], r['motivo']),
+                         (1600 - 5000, -300, 0, 'sin_utilidad_8_semanas'))
+
     # Privacidad, solo lectura y costo ----------------------------------------
     def test_no_expone_datos_personales_ni_escribe(self):
         v = self.nueva_venta(valor=5000, fecha=DIA)

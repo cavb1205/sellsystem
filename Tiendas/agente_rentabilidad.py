@@ -322,7 +322,9 @@ def _retiro(tienda, saldo, saldo_perdida, caja, ocho, cuatro, cambio_cartera_pct
     descapitalizando = (cambio_cartera_pct is not None and cambio_cartera_pct < FRENO_CARTERA_PCT
                         and retirado_8 > max(utilidad_8, CERO))
     sugerido = CERO if pct == 0 or descapitalizando else max(min(cupo, caja_disponible), CERO)
+    # sin_utilidad_8_semanas: los extraordinarios o pérdidas declaradas se comieron lo ganado en 8 semanas.
     motivo = ('ruta_sin_utilidad' if pct == 0 else 'se_esta_descapitalizando' if descapitalizando
+              else 'sin_utilidad_8_semanas' if utilidad_8 <= 0
               else 'ya_se_retiro_el_cupo' if cupo <= 0 else 'caja_negativa' if caja < 0
               else 'caja_insuficiente' if caja_disponible <= 0 else 'limitado_por_caja' if sugerido < cupo
               else 'disponible')
