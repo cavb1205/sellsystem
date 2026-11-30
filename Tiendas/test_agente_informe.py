@@ -453,6 +453,40 @@ class InformeTests(TestCase):
         self.assertEqual(ruta['clientes']['total_vencidos'], 2, 'pérdidas sin declaración y pagados no cuentan')
         self.assertEqual(self.codigos(ruta)['VENCIDO_CON_SALDO']['severidad'], 'alta')
 
+    def test_vencido_con_3_dias_sin_abonar_es_posible_perdida_prioritaria(self):
+        self.nuevo_recaudo(self.venta, DIA)
+        hoy = self.nueva_venta(fecha=date(2026, 6, 1), fecha_vencimiento=DIA - timedelta(days=30), valor=2000)
+        self.nuevo_recaudo(hoy, DIA - timedelta(days=3))           # hoy cumple 3 días completos sin abonar
+        self.nuevo_recaudo(hoy, DIA - timedelta(days=1), valor=0)  # una visita sin pago no es abono
+        abona = self.nueva_venta(fecha=date(2026, 6, 1), fecha_vencimiento=DIA - timedelta(days=5))
+        self.nuevo_recaudo(abona, DIA - timedelta(days=1))         # vencido, pero sigue abonando
+        antiguo = self.nueva_venta(fecha=date(2026, 6, 1), fecha_vencimiento=DIA - timedelta(days=20))
+        self.nuevo_recaudo(antiguo, DIA - timedelta(days=10))      # ya estaba en posible pérdida
+        ruta = self.ruta_a()
+        c = ruta['clientes']
+        self.assertEqual([f['venta_id'] for f in c['vencidos_sin_abonar']], [hoy.id])
+        self.assertEqual((c['total_vencidos_sin_abonar'], c['saldo_vencidos_sin_abonar']), (2, 2400 + 1200))
+        h = self.codigos(ruta)
+        self.assertEqual((h['VENCIDO_SIN_ABONAR']['severidad'], h['VENCIDO_SIN_ABONAR']['datos']['cantidad']), ('alta', 1))
+        self.assertEqual(h['VENCIDO_SIN_ABONAR']['datos']['clientes'][0]['dias_sin_abonar'], 3)
+        # El mismo día no se repite como vencido de 30 días ni en el primer tramo sin abonar.
+        self.assertNotIn(hoy.id, {f['venta_id'] for f in c['vencidos_con_saldo']})
+        self.assertEqual(c['llegaron_al_primer_tramo'], 0)
+        resumido = next(r for r in self.informe(resumido=1)['rutas'] if r['nombre'] == 'Ruta A')['clientes']
+        self.assertNotIn(hoy.id, {f['venta_id'] for f in resumido['sin_abonar']})
+        # Semanal: entran a posibles pérdidas y van primero; quien sigue abonando no.
+        perdidas = self.semana()['posibles_perdidas']
+        self.assertEqual(perdidas['vencidos_sin_abonar'], 2)
+        self.assertEqual({p['venta_id'] for p in perdidas['lista'][:2]}, {hoy.id, antiguo.id})
+        self.assertNotIn(abona.id, {p['venta_id'] for p in perdidas['lista']})
+
+    def test_vencido_semanal_tambien_cuenta_3_dias(self):
+        self.nuevo_recaudo(self.venta, DIA)
+        semanal = self.nueva_venta(fecha=date(2026, 6, 1), fecha_vencimiento=DIA - timedelta(days=2), plazo='Semanal')
+        self.nuevo_recaudo(semanal, DIA - timedelta(days=4))
+        fila = next(p for p in self.semana()['posibles_perdidas']['lista'] if p['venta_id'] == semanal.id)
+        self.assertTrue(fila['vencido_sin_abonar'], 'vencido ya no tiene cuotas: aplica a todos los plazos')
+
     def test_saldo_historico_cuenta_lo_pagado_despues(self):
         pagado_hoy = self.nueva_venta(fecha=date(2026, 9, 1), estado_venta='Pagado', saldo_actual=0)
         self.nuevo_recaudo(pagado_hoy, DIA - timedelta(days=8))
@@ -603,6 +637,54 @@ class InformeTests(TestCase):
         r = self.rentabilidad()
         self.assertEqual(r['veredicto'], 'en_perdida')
         self.assertEqual(r['senales'][0]['codigo'], 'RUTA_EN_PERDIDA')
+
+    def caja_al(self, cuando, saldo):
+        m = MovimientoCaja.objects.create(tienda=self.ruta, tienda_nombre='Ruta A', tipo='AJUSTE', accion='AJUSTE',
+                                          delta=0, saldo_anterior=0, saldo_posterior=saldo, usuario=self.admin)
+        MovimientoCaja.objects.filter(pk=m.pk).update(creado_en=cuando)
+
+    def ruta_que_gana_200_por_semana(self):
+        from Utilidades.models import Utilidad
+        v = self.nueva_venta(valor=10000, fecha=DIA - timedelta(days=60), fecha_vencimiento=DIA + timedelta(days=30))
+        self.nuevo_recaudo(v, DIA - timedelta(days=58), valor=10000)    # recupera el capital
+        for k in range(8):
+            self.nuevo_recaudo(v, DIA - timedelta(weeks=k), valor=200)  # 200 de interés por semana
+        Utilidad.objects.create(fecha=DIA - timedelta(days=20), valor=300, trabajador=self.perfil, tienda=self.ruta)
+
+    def test_retiro_sugerido_segun_meta_utilidad_retiros_y_caja(self):
+        self.ruta_que_gana_200_por_semana()
+        self.caja_al(datetime(2026, 10, 9, 12, tzinfo=CHILE), 100000)
+        with self.settings(AGENTE_METAS_RETIRO={self.ruta.id: 1}):  # meta alcanzada: 75 %
+            r = self.rentabilidad()['retiro']
+        self.assertEqual((r['llego_a_la_meta'], r['pct_de_la_utilidad'], r['utilidad_8_semanas'],
+                          r['retirado_8_semanas'], r['cupo_acumulado']), (True, 75, 1600, 300, 900))
+        self.assertEqual((r['sugerido'], r['motivo']), (900, 'disponible'))
+        r = self.rentabilidad()['retiro']                              # meta por defecto: 14 M, 50 %
+        self.assertEqual((r['meta'], r['llego_a_la_meta'], r['pct_de_la_utilidad'], r['cupo_acumulado'], r['sugerido']),
+                         (14000000, False, 50, 500, 500))
+
+    def test_retiro_con_tope_de_caja_y_caja_negativa(self):
+        self.ruta_que_gana_200_por_semana()
+        self.caja_al(datetime(2026, 10, 9, 12, tzinfo=CHILE), 1000)
+        r = self.rentabilidad()['retiro']
+        self.assertEqual(r['caja_disponible'], 1000 - r['colchon_caja'])
+        self.assertEqual((r['sugerido'], r['motivo']), (min(500, r['caja_disponible']), 'limitado_por_caja'))
+        self.caja_al(datetime(2026, 10, 9, 13, tzinfo=CHILE), -50)
+        r = self.rentabilidad()['retiro']
+        self.assertEqual((r['sugerido'], r['motivo'], r['caja_disponible']), (0, 'caja_negativa', 0))
+
+    def test_sin_retiro_si_la_ruta_no_gana_o_ya_se_retiro_de_mas(self):
+        from Utilidades.models import Utilidad
+        self.ruta_que_gana_200_por_semana()
+        self.caja_al(datetime(2026, 10, 9, 12, tzinfo=CHILE), 100000)
+        Utilidad.objects.create(fecha=DIA - timedelta(days=2), valor=2000, trabajador=self.perfil, tienda=self.ruta)
+        r = self.rentabilidad()['retiro']
+        self.assertEqual((r['sugerido'], r['cupo_acumulado'], r['semanas_para_recuperar_cupo']), (0, 800 - 2300, 15))
+        self.assertIn(r['motivo'], ('ya_se_retiro_el_cupo', 'se_esta_descapitalizando'))
+        for k in range(4):
+            self.gasto(500, tipo='Arriendo', fecha=DIA - timedelta(weeks=k))
+        r = self.rentabilidad()['retiro']
+        self.assertEqual((r['sugerido'], r['pct_de_la_utilidad'], r['motivo']), (0, 0, 'ruta_sin_utilidad'))
 
     # Privacidad, solo lectura y costo ----------------------------------------
     def test_no_expone_datos_personales_ni_escribe(self):

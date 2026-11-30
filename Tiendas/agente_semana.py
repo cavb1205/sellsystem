@@ -33,8 +33,9 @@ LIMITE = 10
 INTERPRETACION = (
     'Salud semanal de cada ruta. en_riesgo = créditos con 30+ días sin abonar, que abonan poco '
     '(7+ cuotas atrasadas) o que pasaron su fecha final con saldo, contados una sola vez por crédito. '
-    'hace_7_dias es la misma medida reconstruida a esa fecha. posibles_perdidas: 60+ días sin abonar '
-    'o 30+ días pasado el plazo (criterio del informe); candidato_castigo (90+) es el de la app. '
+    'hace_7_dias es la misma medida reconstruida a esa fecha. posibles_perdidas: vencidos con 3+ días sin '
+    'abono real (vencido_sin_abonar=true, van primero: prioridad de Camilo), 60+ días sin abonar o 30+ días '
+    'pasado el plazo (criterio del informe), cada crédito una vez; candidato_castigo (90+) es el de la app. '
     'cobranza.cumplimiento_pct = cuotas cubiertas / cuotas exigidas de la semana. Los importes de '
     'cada ruta están en su propia moneda y escala: nunca se suman ni se comparan entre rutas.')
 
@@ -71,16 +72,20 @@ def _posibles_perdidas(sin_abonar, vencidos):
                 'cliente': f['cliente'], 'venta_id': f['venta_id'], 'saldo': f['saldo'], 'plazo': f['plazo'],
                 'dias_sin_abonar': f['dias_sin_abonar'], 'sin_primer_abono': f['sin_primer_abono'],
                 'visitas_sin_pago_desde_ultimo_abono': f['visitas_sin_pago_desde_ultimo_abono'],
-                'candidato_castigo': f['candidato_castigo'], 'dias_pasado_el_plazo': None}
+                'candidato_castigo': f['candidato_castigo'], 'dias_pasado_el_plazo': None,
+                'vencido_sin_abonar': False}
     for f in vencidos:
-        if f['dias_pasado_el_plazo'] >= PERDIDA_PASADO_PLAZO:
+        if f['dias_pasado_el_plazo'] >= PERDIDA_PASADO_PLAZO or f['posible_perdida']:
             fila = filas.setdefault(f['venta_id'], {
                 'cliente': f['cliente'], 'venta_id': f['venta_id'], 'saldo': f['saldo'], 'plazo': f['plazo'],
-                'dias_sin_abonar': None,
+                'dias_sin_abonar': f['dias_sin_abonar'],
                 'candidato_castigo': False})
             fila['dias_pasado_el_plazo'] = f['dias_pasado_el_plazo']
-    orden = sorted(filas.values(), key=lambda f: -(f['saldo'] or 0))
-    return {'creditos': len(orden), 'saldo': _n(_suma(orden)), 'lista': orden[:LIMITE],
+            fila['vencido_sin_abonar'] = f['posible_perdida']
+    # Prioridad de Camilo: primero los vencidos que dejaron de abonar; después por saldo.
+    orden = sorted(filas.values(), key=lambda f: (not f['vencido_sin_abonar'], -(f['saldo'] or 0)))
+    return {'creditos': len(orden), 'saldo': _n(_suma(orden)),
+            'vencidos_sin_abonar': sum(1 for f in orden if f['vencido_sin_abonar']), 'lista': orden[:LIMITE],
             '_ids': [f['venta_id'] for f in orden]}
 
 

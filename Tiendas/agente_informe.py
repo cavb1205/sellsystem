@@ -48,13 +48,20 @@ HITOS_INFORME = (30, 60)
 ATRASO_CUOTAS_INFORME = (7, 14)   # cuotas atrasadas (diario) de quien abona algo pero poco
 DIAS_TARDE = 2                    # abono registrado 2+ días después de su fecha
 HITOS_VENCIDO = (1, 30, 60, 90)   # días pasados del plazo final con saldo
+# Criterio del informe (regla de Camilo, igual para todos los plazos): un crédito vencido con
+# 3 o más días completos sin abono real es posible pérdida prioritaria. Al vencer ya no hay
+# calendario de cuotas (se debe todo el saldo), así que la cadencia semanal o mensual no aplica;
+# si sigue abonando todavía se puede recuperar.
+VENCIDO_SIN_ABONAR_DIAS = 3
 
 INTERPRETACION = (
     'Señales para revisar, no conclusiones. Cada ruta se compara con sus propias últimas 8 semanas '
     '(mismo día de la semana). severidad: info < media < alta < critica; "info" es contexto. '
     'registra_administrador=true: la ruta la registra el propio administrador, así que las '
     'correcciones hechas por él son suyas. creditos_sobre_cupo es informativo: no cambia el semáforo. '
-    'dias_seguidos cuenta días trabajados consecutivos con la misma señal. Los importes de cada ruta están en su propia moneda y escala: '
+    'dias_seguidos cuenta días trabajados consecutivos con la misma señal. '
+    'VENCIDO_SIN_ABONAR: vencido con 3+ días sin abono real = posible pérdida prioritaria (criterio del informe '
+    'para todos los plazos); total_vencidos_sin_abonar y saldo_vencidos_sin_abonar cuentan todos los de la ruta. Los importes de cada ruta están en su propia moneda y escala: '
     'nunca se suman ni se comparan entre rutas.')
 RESUMIDO = ('resumido=true: las listas de clientes traen solo lo de hoy, primero los de mayor tramo y saldo; los totales '
             'son completos. Para ver todos los nombres de una ruta, pide el informe con ruta=<nombre>.')
@@ -599,15 +606,27 @@ def _abonan_poco(tienda, fecha, excluir=()):
 
 
 def _vencidos(tienda, fecha):
-    """Créditos que pasaron su fecha final (ya incluye la tolerancia de la app) con saldo."""
-    ventas = _activos_al(tienda, fecha).filter(fecha_vencimiento__lt=fecha).select_related('cliente')
+    """Créditos que pasaron su fecha final (ya incluye la tolerancia de la app) con saldo.
+
+    ``dias_sin_abonar`` se mide como en ``_sin_abonar`` para diario: días completos desde el
+    último abono real (sin renovaciones ni visitas) o desde la venta. ``posible_perdida`` =
+    ``VENCIDO_SIN_ABONAR_DIAS`` o más; ``entro_hoy_a_posible_perdida`` marca el día en que llega
+    a ese umbral (o el día en que vence si ya lo tenía), para avisar una sola vez.
+    """
+    reales = Q(recaudo__valor_recaudo__gt=0, recaudo__es_renovacion=False, recaudo__fecha_recaudo__lte=fecha)
+    ventas = _activos_al(tienda, fecha).filter(fecha_vencimiento__lt=fecha) \
+        .annotate(ultimo=Max('recaudo__fecha_recaudo', filter=reales)).select_related('cliente')
     filas = []
     for v in _con_saldo_al(ventas):
         dias = (fecha - v.fecha_vencimiento).days
         total = v.total_a_pagar()
+        sin_abonar = dias_completos_sin_abono(v.ultimo or v.fecha_venta, hoy=fecha + timedelta(days=1))
+        perdida = sin_abonar >= VENCIDO_SIN_ABONAR_DIAS
         filas.append({'cliente': _cliente(v), 'venta_id': v.id, 'plazo': v.plazo, 'saldo': _n(v.saldo_actual),
                       'dias_pasado_el_plazo': dias,
                       'pendiente_pct': round(v.saldo_actual / total * 100) if total else None,
+                      'dias_sin_abonar': sin_abonar, 'posible_perdida': perdida,
+                      'entro_hoy_a_posible_perdida': perdida and (sin_abonar == VENCIDO_SIN_ABONAR_DIAS or dias == 1),
                       'cruzo_hoy': dias in HITOS_VENCIDO})
     filas.sort(key=lambda f: (not f['cruzo_hoy'], -(f['saldo'] or 0)))
     return filas
@@ -681,6 +700,11 @@ def _atencion(tienda, fecha):
     # Los que llevan una semana o más sin abonar ya figuran arriba: no se repiten como "abonan poco".
     poco = _abonan_poco(tienda, fecha, excluir={f['venta_id'] for f in sin_abonar if f['tramo'] >= 2})
     vencidos = _vencidos(tienda, fecha)
+    perdiendose = [f for f in vencidos if f['posible_perdida']]
+    # Los que entraron hoy a posible pérdida por estar vencidos sin abonar se avisan solo aquí:
+    # no se repiten ese día en SIN_ABONAR, POSIBLE_PERDIDA ni VENCIDO_CON_SALDO.
+    vencidos_hoy = [f for f in perdiendose if f['entro_hoy_a_posible_perdida']]
+    ya_avisados = {f['venta_id'] for f in vencidos_hoy}
     datos = {
         'sin_abonar': sin_abonar[:LIMITE + 5], 'total_sin_abonar': len(sin_abonar),
         'sin_abonar_sin_visitas': sum(1 for f in sin_abonar if not f['visitas_sin_pago_desde_ultimo_abono']),
@@ -689,7 +713,11 @@ def _atencion(tienda, fecha):
         'terminaron_de_pagar': [{'cliente': _cliente(v), 'venta_id': v.id, 'valor_credito': _n(v.valor_venta)}
                                 for v in terminaron[:LIMITE]],
         'abonan_poco': [f for f in poco if f['cruzo_hoy']][:LIMITE], 'total_abonan_poco': len(poco),
-        'vencidos_con_saldo': [f for f in vencidos if f['cruzo_hoy']][:LIMITE], 'total_vencidos': len(vencidos),
+        'vencidos_con_saldo': [f for f in vencidos if f['cruzo_hoy'] and f['venta_id'] not in ya_avisados][:LIMITE],
+        'total_vencidos': len(vencidos),
+        'vencidos_sin_abonar': vencidos_hoy[:LIMITE],
+        'total_vencidos_sin_abonar': len(perdiendose),
+        'saldo_vencidos_sin_abonar': _n(sum((Decimal(str(f['saldo'] or 0)) for f in perdiendose), Decimal('0'))),
     }
     hallazgos = []
     # El primer tramo (3 días en diario) es frecuente, sobre todo tras el domingo: va en la
@@ -698,9 +726,18 @@ def _atencion(tienda, fecha):
               'sin_primer_abono', 'candidato_castigo')
     # Hasta el tramo crítico de la app (14 diario, 30 semanal, 75 mensual) es SIN_ABONAR; los
     # hitos posteriores (30/60 del informe y 90 de la app) son POSIBLE_PERDIDA.
-    cruzaron = [f for f in sin_abonar if f['cruzo_hoy'] and f['tramo'] >= 2 and f['hito'] <= f['critico_app']]
-    graves = [f for f in sin_abonar if f['cruzo_hoy'] and f['hito'] > f['critico_app']]
-    datos['llegaron_al_primer_tramo'] = sum(1 for f in sin_abonar if f['cruzo_hoy'] and f['tramo'] == 1)
+    cruzaron = [f for f in sin_abonar if f['cruzo_hoy'] and f['tramo'] >= 2 and f['hito'] <= f['critico_app']
+                and f['venta_id'] not in ya_avisados]
+    graves = [f for f in sin_abonar if f['cruzo_hoy'] and f['hito'] > f['critico_app'] and f['venta_id'] not in ya_avisados]
+    datos['llegaron_al_primer_tramo'] = sum(1 for f in sin_abonar if f['cruzo_hoy'] and f['tramo'] == 1
+                                            and f['venta_id'] not in ya_avisados)
+    if vencidos_hoy:
+        hallazgos.append(_hallazgo(
+            'VENCIDO_SIN_ABONAR', 'alta',
+            f'Créditos vencidos que llegaron a {VENCIDO_SIN_ABONAR_DIAS} días o más sin abonar: posible pérdida prioritaria',
+            cantidad=len(vencidos_hoy), total_ruta=len(perdiendose), saldo_total_ruta=datos['saldo_vencidos_sin_abonar'],
+            clientes=[{k: f[k] for k in ('cliente', 'venta_id', 'saldo', 'dias_sin_abonar', 'dias_pasado_el_plazo',
+                                         'pendiente_pct')} for f in vencidos_hoy[:5]]))
     if cruzaron:
         hallazgos.append(_hallazgo(
             'SIN_ABONAR', 'alta', 'Clientes que llegaron a una semana o más sin abonar', cantidad=len(cruzaron),
@@ -776,12 +813,13 @@ def informe_ruta(tienda, fecha, admin_id):
 def _resumir(ruta):
     """Recorta las listas de clientes que el informe de todas las rutas no muestra."""
     c = dict(ruta['clientes'])
+    avisados = {f['venta_id'] for f in c['vencidos_sin_abonar']}  # ya van en su propia lista
     c['sin_abonar'] = [{k: f[k] for k in RESUMEN_CAMPOS_SIN_ABONAR}
-                       for f in c['sin_abonar'] if f['cruzo_hoy']][:RESUMEN_LIMITE]
+                       for f in c['sin_abonar'] if f['cruzo_hoy'] and f['venta_id'] not in avisados][:RESUMEN_LIMITE]
     c['criticos_por_saldo'] = [{k: f[k] for k in ('cliente', 'venta_id', 'saldo', 'dias_sin_abono')}
                                for f in c['criticos_por_saldo'][:RESUMEN_CRITICOS]]
     for clave in ('entraron_en_riesgo', 'dejaron_de_pagar_de_golpe', 'terminaron_de_pagar',
-                  'abonan_poco', 'vencidos_con_saldo'):
+                  'abonan_poco', 'vencidos_con_saldo', 'vencidos_sin_abonar'):
         c[clave] = c[clave][:RESUMEN_LIMITE]
     return {**ruta, 'clientes': c}
 

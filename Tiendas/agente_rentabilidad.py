@@ -26,6 +26,7 @@ from datetime import timedelta
 from decimal import Decimal
 from statistics import median
 
+from django.conf import settings
 from django.db.models import Q, Sum
 from rest_framework import status
 from rest_framework.response import Response
@@ -51,6 +52,15 @@ CARTERA_SE_ACHICA_PCT = 90                # capital hoy / hace 4 semanas
 CARTERA_CRECE_PCT = 25                    # crecimiento que explica una rentabilidad baja
 CERO = Decimal('0')
 
+# Retiro sugerido (regla acordada con Camilo; criterio del informe, no de la app ni recomendación
+# financiera). Los montos están en la escala de cada ruta: la meta por ruta (p. ej. una que
+# registra en miles) se configura en ``AGENTE_METAS_RETIRO`` = {tienda_id: meta} de variables.py.
+META_RETIRO = Decimal('14000000')        # saldo sano + caja con el que una ruta está madura
+PAGO_RUTA_MADURA = Decimal('0.75')       # de la utilidad de 8 semanas; el 25 % blinda el capital
+PAGO_RUTA_EN_CRECIMIENTO = Decimal('0.5')
+COLCHON_CAJA = Decimal('0.05')           # del saldo en cartera: queda en caja para seguir prestando
+FRENO_CARTERA_PCT = -10                  # cambio del capital en cartera en 4 semanas
+
 INTERPRETACION = (
     'Rentabilidad por ruta. interes_cobrado sigue la regla de la app (cada abono paga primero el capital '
     'y después el interés), igual que Reportes → Utilidad. utilidad_operativa = interés − gastos de operación; utilidad_neta = '
@@ -60,7 +70,15 @@ INTERPRETACION = (
     'Extraordinarios, umbrales y veredicto son criterio del informe, no de la app. En un crédito renovado '
     'el valor_venta incluye el interés capitalizado del anterior y cuenta como capital (regla de la app): '
     'baja un poco la rentabilidad de las rutas que renuevan mucho. Los importes de cada ruta están en su '
-    'propia moneda y escala: nunca se suman ni se comparan entre rutas.')
+    'propia moneda y escala: nunca se suman ni se comparan entre rutas. '
+    'retiro: sugerencia según la regla de Camilo, no recomendación financiera. saldo_sano = saldo en cartera − '
+    'saldo en posible pérdida (vencidos con 3+ días sin abono, 60+ días sin abonar, 30+ días vencidos, '
+    'candidatos a castigo); base = saldo_sano + caja positiva; madura si base ≥ meta (META_RETIRO o la de '
+    'la ruta). utilidad_8_semanas = interés cobrado (capital primero) − gastos de operación y extraordinarios '
+    '− capital perdido declarado; sin aportes, retiros ni cuadres de caja. cupo = pct × utilidad_8_semanas − '
+    'retirado_8_semanas (pct: 75 % madura, 50 % en crecimiento, 0 si la utilidad operativa de 4 semanas no es '
+    'positiva). sugerido = min(cupo, caja − 5 % del saldo), nunca negativo; 0 si el capital en cartera cayó '
+    'más de 10 % en 4 semanas y se retiró más de lo ganado en 8.')
 
 
 def _pct(a, b):
@@ -263,6 +281,9 @@ def rentabilidad_ruta(tienda, hasta, admin_id):
         'gastos_operacion_por_tipo': sorted(({'tipo': k, 'valor': _n(v)} for k, v in por_tipo.items()),
                                             key=lambda x: -x['valor']),
     }
+    resumen['retiro'] = _retiro(tienda, Decimal(str(riesgo['saldo_cartera'] or 0)),
+                                Decimal(str(perdidas['saldo'] or 0)), caja, _sumar(semanas), cuatro,
+                                resumen['capital']['cambio_cartera_pct'])
     resumen['senales'] = _senales(semana, cuatro, anteriores, resumen, caja, caja_antes, invertido, utilidad_semanal)
     resumen['senales'].sort(key=lambda h: -PESO[h['severidad']])
     severidades = {h['severidad'] for h in resumen['senales']}
@@ -275,6 +296,44 @@ def rentabilidad_ruta(tienda, hasta, admin_id):
             'hasta': hasta.isoformat(), 'registra_administrador': _registra_administrador(tienda, hasta, admin_id),
             'veredicto': veredicto, 'alerta': 'rojo' if severidades & {'alta', 'critica'} else
             'amarillo' if 'media' in severidades else 'verde', **resumen}
+
+
+def _meta_retiro(tienda):
+    metas = getattr(settings, 'AGENTE_METAS_RETIRO', None) or {}
+    meta = metas.get(tienda.id, metas.get(str(tienda.id)))
+    return Decimal(str(meta)) if meta is not None else META_RETIRO
+
+
+def _retiro(tienda, saldo, saldo_perdida, caja, ocho, cuatro, cambio_cartera_pct):
+    """Monto sugerido para retirar hoy y de dónde sale (todo en la escala de la ruta)."""
+    meta = _meta_retiro(tienda)
+    saldo_sano = max(saldo - saldo_perdida, CERO)
+    base = saldo_sano + max(caja, CERO)
+    madura = base >= meta
+    operativa_4 = cuatro['interes_cobrado'] - cuatro['gastos_operacion']
+    utilidad_8 = (ocho['interes_cobrado'] - ocho['gastos_operacion'] - ocho['gastos_extraordinarios']
+                  - ocho['perdidas_declaradas'])
+    retirado_8 = ocho['retiros']
+    pct = CERO if operativa_4 <= 0 else PAGO_RUTA_MADURA if madura else PAGO_RUTA_EN_CRECIMIENTO
+    cupo = (pct * max(utilidad_8, CERO) - retirado_8).quantize(Decimal('1'))
+    colchon = (saldo * COLCHON_CAJA).quantize(Decimal('1'))
+    caja_disponible = max(caja - colchon, CERO)
+    descapitalizando = (cambio_cartera_pct is not None and cambio_cartera_pct < FRENO_CARTERA_PCT
+                        and retirado_8 > max(utilidad_8, CERO))
+    sugerido = CERO if pct == 0 or descapitalizando else max(min(cupo, caja_disponible), CERO)
+    motivo = ('ruta_sin_utilidad' if pct == 0 else 'se_esta_descapitalizando' if descapitalizando
+              else 'ya_se_retiro_el_cupo' if cupo <= 0 else 'caja_negativa' if caja < 0
+              else 'caja_insuficiente' if caja_disponible <= 0 else 'limitado_por_caja' if sugerido < cupo
+              else 'disponible')
+    utilidad_semanal = operativa_4 / 4
+    semanas = (-cupo / (pct * utilidad_semanal)).to_integral_value(rounding='ROUND_CEILING') \
+        if cupo < 0 and pct and utilidad_semanal > 0 else None
+    return {'sugerido': _n(sugerido.quantize(Decimal('1'))), 'motivo': motivo,
+            'meta': _n(meta), 'saldo_sano': _n(saldo_sano), 'base': _n(base), 'llego_a_la_meta': madura,
+            'pct_de_la_utilidad': int(pct * 100), 'utilidad_8_semanas': _n(utilidad_8),
+            'retirado_8_semanas': _n(retirado_8), 'cupo_acumulado': _n(cupo),
+            'caja': _n(caja), 'colchon_caja': _n(colchon), 'caja_disponible': _n(caja_disponible),
+            'semanas_para_recuperar_cupo': int(semanas) if semanas is not None else None}
 
 
 def _senales(semana, cuatro, anteriores, r, caja, caja_antes, invertido, utilidad_semanal):
