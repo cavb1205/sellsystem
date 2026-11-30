@@ -34,7 +34,7 @@ INTERPRETACION = (
     'Salud semanal de cada ruta. en_riesgo = créditos con 30+ días sin abonar, que abonan poco '
     '(7+ cuotas atrasadas) o que pasaron su fecha final con saldo, contados una sola vez por crédito. '
     'hace_7_dias es la misma medida reconstruida a esa fecha. posibles_perdidas: vencidos con 3+ días sin '
-    'abono real (vencido_sin_abonar=true, van primero: prioridad de Camilo), 60+ días sin abonar o 30+ días '
+    'abono real sin contar domingos (vencido_sin_abonar=true, van primero: prioridad de Camilo), 60+ días sin abonar o 30+ días '
     'pasado el plazo (criterio del informe), cada crédito una vez; candidato_castigo (90+) es el de la app. '
     'cobranza.cumplimiento_pct = cuotas cubiertas / cuotas exigidas de la semana. Los importes de '
     'cada ruta están en su propia moneda y escala: nunca se suman ni se comparan entre rutas.')

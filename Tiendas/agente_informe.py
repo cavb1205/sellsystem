@@ -53,6 +53,9 @@ HITOS_VENCIDO = (1, 30, 60, 90)   # días pasados del plazo final con saldo
 # calendario de cuotas (se debe todo el saldo), así que la cadencia semanal o mensual no aplica;
 # si sigue abonando todavía se puede recuperar.
 VENCIDO_SIN_ABONAR_DIAS = 3
+# Pedido de Camilo: en esa regla el domingo no cuenta como día sin abonar (casi no se cobra).
+# Solo aplica a los vencidos; los tramos de la app siguen en días calendario.
+DIA_SIN_COBRO = 6  # date.weekday(): domingo
 
 INTERPRETACION = (
     'Señales para revisar, no conclusiones. Cada ruta se compara con sus propias últimas 8 semanas '
@@ -61,7 +64,7 @@ INTERPRETACION = (
     'correcciones hechas por él son suyas. creditos_sobre_cupo es informativo: no cambia el semáforo. '
     'dias_seguidos cuenta días trabajados consecutivos con la misma señal. '
     'VENCIDO_SIN_ABONAR: vencido con 3+ días sin abono real = posible pérdida prioritaria (criterio del informe '
-    'para todos los plazos); total_vencidos_sin_abonar y saldo_vencidos_sin_abonar cuentan todos los de la ruta. Los importes de cada ruta están en su propia moneda y escala: '
+    'para todos los plazos; en esa regla dias_sin_abonar no cuenta domingos); total_vencidos_sin_abonar y saldo_vencidos_sin_abonar cuentan todos los de la ruta. Los importes de cada ruta están en su propia moneda y escala: '
     'nunca se suman ni se comparan entre rutas.')
 RESUMIDO = ('resumido=true: las listas de clientes traen solo lo de hoy, primero los de mayor tramo y saldo; los totales '
             'son completos. Para ver todos los nombres de una ruta, pide el informe con ruta=<nombre>.')
@@ -605,13 +608,28 @@ def _abonan_poco(tienda, fecha, excluir=()):
     return filas
 
 
+def _dias_sin_abono_sin_domingos(referencia, hoy):
+    """Jornadas completas entre ``referencia`` y ``hoy`` (abierto), sin contar ``DIA_SIN_COBRO``.
+
+    Misma convención que ``Ventas.riesgo.dias_completos_sin_abono`` (hoy sigue abierto).
+    """
+    if not referencia:
+        return 0
+    total = max(0, (hoy - referencia).days - 1)
+    inicio = referencia + timedelta(days=1)
+    semanas, resto = divmod(total, 7)
+    domingo_en_resto = (DIA_SIN_COBRO - inicio.weekday()) % 7 < resto
+    return total - semanas - (1 if domingo_en_resto else 0)
+
+
 def _vencidos(tienda, fecha):
     """Créditos que pasaron su fecha final (ya incluye la tolerancia de la app) con saldo.
 
-    ``dias_sin_abonar`` se mide como en ``_sin_abonar`` para diario: días completos desde el
-    último abono real (sin renovaciones ni visitas) o desde la venta. ``posible_perdida`` =
-    ``VENCIDO_SIN_ABONAR_DIAS`` o más; ``entro_hoy_a_posible_perdida`` marca el día en que llega
-    a ese umbral (o el día en que vence si ya lo tenía): un aviso por episodio sin abonar.
+    ``dias_sin_abonar``: días completos desde el último abono real (sin renovaciones ni visitas)
+    o desde la venta, sin contar domingos (``DIA_SIN_COBRO``). ``posible_perdida`` =
+    ``VENCIDO_SIN_ABONAR_DIAS`` o más; ``entro_hoy_a_posible_perdida`` marca el día en que cruza
+    ese umbral (o el día en que vence si ya lo tenía): un aviso por episodio sin abonar. Como el
+    domingo no suma, ese día nadie cruza y quien llegó el sábado no se repite.
     """
     reales = Q(recaudo__valor_recaudo__gt=0, recaudo__es_renovacion=False, recaudo__fecha_recaudo__lte=fecha)
     ventas = _activos_al(tienda, fecha).filter(fecha_vencimiento__lt=fecha) \
@@ -620,13 +638,15 @@ def _vencidos(tienda, fecha):
     for v in _con_saldo_al(ventas):
         dias = (fecha - v.fecha_vencimiento).days
         total = v.total_a_pagar()
-        sin_abonar = dias_completos_sin_abono(v.ultimo or v.fecha_venta, hoy=fecha + timedelta(days=1))
+        referencia = v.ultimo or v.fecha_venta
+        sin_abonar = _dias_sin_abono_sin_domingos(referencia, fecha + timedelta(days=1))
         perdida = sin_abonar >= VENCIDO_SIN_ABONAR_DIAS
+        cruzo = perdida and _dias_sin_abono_sin_domingos(referencia, fecha) < VENCIDO_SIN_ABONAR_DIAS
         filas.append({'cliente': _cliente(v), 'venta_id': v.id, 'plazo': v.plazo, 'saldo': _n(v.saldo_actual),
                       'dias_pasado_el_plazo': dias,
                       'pendiente_pct': round(v.saldo_actual / total * 100) if total else None,
                       'dias_sin_abonar': sin_abonar, 'posible_perdida': perdida,
-                      'entro_hoy_a_posible_perdida': perdida and (sin_abonar == VENCIDO_SIN_ABONAR_DIAS or dias == 1),
+                      'entro_hoy_a_posible_perdida': cruzo or (perdida and dias == 1),
                       'cruzo_hoy': dias in HITOS_VENCIDO})
     filas.sort(key=lambda f: (not f['cruzo_hoy'], -(f['saldo'] or 0)))
     return filas

@@ -480,6 +480,31 @@ class InformeTests(TestCase):
         self.assertEqual({p['venta_id'] for p in perdidas['lista'][:2]}, {hoy.id, antiguo.id})
         self.assertNotIn(abona.id, {p['venta_id'] for p in perdidas['lista']})
 
+    def test_vencidos_sin_abonar_no_cuentan_domingos(self):
+        jueves, sabado, domingo, lunes = date(2026, 10, 1), date(2026, 10, 3), date(2026, 10, 4), date(2026, 10, 5)
+        self.assertEqual((jueves.weekday(), domingo.weekday()), (3, 6))
+        v = self.nueva_venta(fecha=date(2026, 6, 1), fecha_vencimiento=date(2026, 9, 20))
+        self.nuevo_recaudo(v, jueves)
+        fila = lambda f: next(x for x in agente_informe._vencidos(self.ruta, f) if x['venta_id'] == v.id)
+        self.assertEqual((fila(domingo)['dias_sin_abonar'], fila(domingo)['posible_perdida']), (2, False),
+                         'viernes y sábado; el domingo no suma')
+        self.assertEqual((fila(lunes)['dias_sin_abonar'], fila(lunes)['entro_hoy_a_posible_perdida']), (3, True))
+        llega_sabado = self.nueva_venta(fecha=date(2026, 6, 1), fecha_vencimiento=date(2026, 9, 20))
+        self.nuevo_recaudo(llega_sabado, date(2026, 9, 30))  # miércoles: jueves, viernes y sábado
+        fila = lambda f: next(x for x in agente_informe._vencidos(self.ruta, f) if x['venta_id'] == llega_sabado.id)
+        self.assertEqual((fila(sabado)['dias_sin_abonar'], fila(sabado)['entro_hoy_a_posible_perdida']), (3, True))
+        self.assertEqual((fila(domingo)['dias_sin_abonar'], fila(domingo)['entro_hoy_a_posible_perdida']), (3, False),
+                         'el domingo no se repite el aviso')
+        self.assertEqual((fila(lunes)['dias_sin_abonar'], fila(lunes)['entro_hoy_a_posible_perdida']), (4, False))
+        # Varias semanas: se descuenta un domingo por semana.
+        self.assertEqual(agente_informe._dias_sin_abono_sin_domingos(date(2026, 9, 29), date(2026, 10, 10)), 9)
+
+    def test_vencido_semanal_sin_domingos_igual(self):
+        semanal = self.nueva_venta(fecha=date(2026, 6, 1), fecha_vencimiento=date(2026, 9, 20), plazo='Semanal')
+        self.nuevo_recaudo(semanal, date(2026, 10, 1))
+        fila = next(x for x in agente_informe._vencidos(self.ruta, date(2026, 10, 5)) if x['venta_id'] == semanal.id)
+        self.assertEqual((fila['dias_sin_abonar'], fila['posible_perdida']), (3, True))
+
     def test_vencido_semanal_tambien_cuenta_3_dias(self):
         self.nuevo_recaudo(self.venta, DIA)
         semanal = self.nueva_venta(fecha=date(2026, 6, 1), fecha_vencimiento=DIA - timedelta(days=2), plazo='Semanal')

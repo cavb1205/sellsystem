@@ -72,7 +72,7 @@ INTERPRETACION = (
     'baja un poco la rentabilidad de las rutas que renuevan mucho. Los importes de cada ruta están en su '
     'propia moneda y escala: nunca se suman ni se comparan entre rutas. '
     'retiro: sugerencia según la regla de Camilo, no recomendación financiera. saldo_sano = saldo en cartera − '
-    'saldo en posible pérdida (vencidos con 3+ días sin abono, 60+ días sin abonar, 30+ días vencidos, '
+    'saldo en posible pérdida (vencidos con 3+ días sin abono sin contar domingos, 60+ días sin abonar, 30+ días vencidos, '
     'candidatos a castigo); base = saldo_sano + caja positiva; madura si base ≥ meta (META_RETIRO o la de '
     'la ruta). utilidad_8_semanas = interés cobrado (capital primero) − gastos de operación y extraordinarios '
     '− capital perdido declarado; sin aportes, retiros ni cuadres de caja. cupo = pct × utilidad_8_semanas − '
