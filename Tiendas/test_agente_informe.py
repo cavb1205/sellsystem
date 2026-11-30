@@ -22,6 +22,16 @@ CHILE = ZoneInfo('America/Santiago')
 DIA = date(2026, 10, 9)  # "ayer" según el reloj fijo de las pruebas (viernes)
 
 
+def hace(dias, hasta=DIA):
+    """Fecha del último abono para que a ``hasta`` lleve ``dias`` días sin abonar sin contar domingos."""
+    fecha, contados = hasta, 0
+    while contados < dias:
+        if fecha.weekday() != 6:
+            contados += 1
+        fecha -= timedelta(days=1)
+    return fecha
+
+
 @override_settings(ROOT_URLCONF='Tiendas.test_agente_api', AGENTE_JARVIS_TOKEN=TOKEN,
                    TELEGRAM_ALERTAS_USERNAME='admin-pruebas')
 class InformeTests(TestCase):
@@ -230,14 +240,15 @@ class InformeTests(TestCase):
         self.nuevo_recaudo(original, DIA - timedelta(days=20))
         self.nueva_venta(fecha=DIA, cliente=original.cliente, origen_renovacion=original)
         h = self.codigos(self.ruta_a())['RENOVACION_CON_MORA']
-        self.assertEqual((h['severidad'], h['datos']['dias_sin_abono_al_renovar']), ('alta', 19))
+        self.assertEqual((h['severidad'], h['datos']['dias_sin_abono_al_renovar']), ('alta', 16),
+                         '19 días calendario menos 3 domingos')
 
     def test_renovacion_mensual_usa_los_tramos_de_la_app(self):
         original = self.nueva_venta(fecha=date(2026, 6, 1), plazo='Mensual')
         self.nuevo_recaudo(original, DIA - timedelta(days=31))
         self.nueva_venta(fecha=DIA, cliente=original.cliente, origen_renovacion=original, plazo='Mensual')
         self.assertNotIn('RENOVACION_CON_MORA', self.codigos(self.ruta_a()), 'pagar una vez al mes es normal')
-        Recaudo.objects.filter(venta=original).update(fecha_recaudo=DIA - timedelta(days=50))
+        Recaudo.objects.filter(venta=original).update(fecha_recaudo=hace(50, DIA - timedelta(days=1)))
         self.assertEqual(self.codigos(self.ruta_a())['RENOVACION_CON_MORA']['severidad'], 'media')
 
     def test_mensual_en_mora_se_mide_por_cuota_vencida(self):
@@ -277,11 +288,11 @@ class InformeTests(TestCase):
     def test_clientes_sin_abonar_por_tramos(self):
         self.nuevo_recaudo(self.venta, DIA)  # el crédito del fixture queda al día
         siete = self.nueva_venta(fecha=date(2026, 9, 1))
-        self.nuevo_recaudo(siete, DIA - timedelta(days=7))
+        self.nuevo_recaudo(siete, hace(7))  # los domingos no cuentan
         self.nuevo_recaudo(siete, DIA - timedelta(days=3), valor=0)
         self.nuevo_recaudo(siete, DIA - timedelta(days=1), valor=0)
         cinco = self.nueva_venta(fecha=date(2026, 9, 1))
-        self.nuevo_recaudo(cinco, DIA - timedelta(days=5))
+        self.nuevo_recaudo(cinco, hace(5))
         al_dia = self.nueva_venta(fecha=date(2026, 6, 1), plazo='Mensual')
         self.nuevo_recaudo(al_dia, date(2026, 6, 5), valor=1200)  # pagó por adelantado
         ruta = self.ruta_a()
@@ -293,7 +304,7 @@ class InformeTests(TestCase):
                           lista[cinco.id]['visitas_sin_pago_desde_ultimo_abono']), (1, False, 0))
         self.assertEqual(ruta['clientes']['sin_abonar'][0]['venta_id'], siete.id)
         tres = self.nueva_venta(fecha=date(2026, 9, 1))
-        self.nuevo_recaudo(tres, DIA - timedelta(days=3))
+        self.nuevo_recaudo(tres, hace(3))
         otra = self.ruta_a()
         self.assertEqual(otra['clientes']['llegaron_al_primer_tramo'], 1)
         self.assertEqual(self.codigos(otra)['SIN_ABONAR']['datos']['cantidad'], 1, 'el de 3 días no entra al hallazgo')
@@ -305,9 +316,9 @@ class InformeTests(TestCase):
     def test_modo_resumido_recorta_listas_sin_cambiar_totales(self):
         self.nuevo_recaudo(self.venta, DIA)
         siete = self.nueva_venta(fecha=date(2026, 9, 1))
-        self.nuevo_recaudo(siete, DIA - timedelta(days=7))
+        self.nuevo_recaudo(siete, hace(7))
         cinco = self.nueva_venta(fecha=date(2026, 9, 1))
-        self.nuevo_recaudo(cinco, DIA - timedelta(days=5))
+        self.nuevo_recaudo(cinco, hace(5))
         completo = self.informe()
         resumen = self.informe(resumido='1')
         self.assertFalse(completo['resumido'])
@@ -348,7 +359,8 @@ class InformeTests(TestCase):
         self.assertEqual(clientes['sin_abonar'][0]['venta_id'], self.venta.id)
         self.nuevo_recaudo(self.venta, DIA)
         fila = self.ruta_a()['clientes']['entraron_en_riesgo'][0]
-        self.assertEqual((fila['cliente'], fila['motivo'], fila['dias_sin_abono']), ('Cliente Prueba', 'mora', 7))
+        self.assertEqual((fila['cliente'], fila['motivo'], fila['dias_sin_abono']), ('Cliente Prueba', 'mora', 0),
+                         'los días no salen de la alerta (calendario): se cuentan sin domingos desde el último abono')
 
     def test_recaudo_bajo_varios_dias_seguidos_sube_a_alta(self):
         v = self.nueva_venta()
@@ -390,9 +402,11 @@ class InformeTests(TestCase):
 
     def mensual_con_mora(self, dias):
         from Ventas.calendario import calcular_calendario
-        k = next(k for k in range(30, 400) if calcular_calendario(
+        from Tiendas.agente_api import dias_sin_abono_sin_domingos
+        mora = lambda k: dias_sin_abono_sin_domingos(date.fromisoformat(calcular_calendario(
             fecha_venta=DIA - timedelta(days=k), cuotas=20, plazo='Mensual', total=1200, abonado=0,
-            consulta=DIA, version=0)['dias_mora'] == dias)
+            consulta=DIA, version=0)['proxima_cuota']), DIA + timedelta(days=1))  # mora sin domingos
+        k = next(k for k in range(30, 400) if mora(k) == dias)
         return self.nueva_venta(fecha=DIA - timedelta(days=k), plazo='Mensual')
 
     def test_mensual_respeta_los_tramos_de_la_app(self):
@@ -411,13 +425,13 @@ class InformeTests(TestCase):
     def test_posible_perdida_a_los_30_y_90_dias(self):
         self.nuevo_recaudo(self.venta, DIA)
         treinta = self.nueva_venta(fecha=date(2026, 6, 1))
-        self.nuevo_recaudo(treinta, DIA - timedelta(days=30))
+        self.nuevo_recaudo(treinta, hace(30))
         h = self.codigos(self.ruta_a())
         self.assertNotIn('SIN_ABONAR', h, 'el de 30 días es una posible pérdida, no "una semana sin abonar"')
         self.assertEqual((h['POSIBLE_PERDIDA']['severidad'], h['POSIBLE_PERDIDA']['datos']['clientes'][0]['dias_sin_abonar']),
                          ('alta', 30))
         noventa = self.nueva_venta(fecha=date(2026, 6, 1))
-        self.nuevo_recaudo(noventa, DIA - timedelta(days=90))
+        self.nuevo_recaudo(noventa, hace(90))
         h = self.codigos(self.ruta_a())['POSIBLE_PERDIDA']
         self.assertEqual((h['severidad'], h['datos']['cantidad']), ('critica', 2))
         self.assertTrue(h['datos']['clientes'][0]['candidato_castigo'] or h['datos']['clientes'][1]['candidato_castigo'])
@@ -499,6 +513,27 @@ class InformeTests(TestCase):
         # Varias semanas: se descuenta un domingo por semana.
         self.assertEqual(agente_informe._dias_sin_abono_sin_domingos(date(2026, 9, 29), date(2026, 10, 10)), 9)
 
+    def test_tramos_sin_abonar_no_cuentan_ni_repiten_el_domingo(self):
+        sabado, domingo, lunes = date(2026, 10, 3), date(2026, 10, 4), date(2026, 10, 5)
+        v = self.nueva_venta(fecha=date(2026, 9, 1))
+        self.nuevo_recaudo(v, hace(7, sabado))  # llega a 7 el sábado
+        fila = lambda f: next(x for x in agente_informe._sin_abonar(self.ruta, f) if x['venta_id'] == v.id)
+        self.assertEqual((fila(sabado)['dias_sin_abonar'], fila(sabado)['tramo'], fila(sabado)['cruzo_hoy']), (7, 2, True))
+        self.assertEqual((fila(domingo)['dias_sin_abonar'], fila(domingo)['cruzo_hoy']), (7, False),
+                         'el domingo no suma ni repite el aviso del sábado')
+        self.assertEqual((fila(lunes)['dias_sin_abonar'], fila(lunes)['cruzo_hoy']), (8, False))
+
+    def test_ficha_de_cliente_cuenta_sin_domingos(self):
+        hoy = DIA + timedelta(days=1)  # reloj fijo de las pruebas
+        v = self.nueva_venta(fecha=date(2026, 9, 1))
+        self.nuevo_recaudo(v, hace(8))
+        respuesta = self.api_agente.get('/tiendas/agente/cliente/', {'buscar': v.cliente.nombres})
+        self.assertEqual(respuesta.status_code, 200, respuesta.content)
+        fila = next(c for c in respuesta.json()['creditos'] if c['venta_id'] == v.id)
+        self.assertEqual(fila['dias_sin_abono'],
+                         agente_informe.dias_sin_abono_sin_domingos(hace(8), hoy + timedelta(days=1)))
+        self.assertLess(fila['dias_sin_abono'], (hoy - hace(8)).days, 'descuenta al menos un domingo')
+
     def test_vencido_semanal_sin_domingos_igual(self):
         semanal = self.nueva_venta(fecha=date(2026, 6, 1), fecha_vencimiento=date(2026, 9, 20), plazo='Semanal')
         self.nuevo_recaudo(semanal, date(2026, 10, 1))
@@ -514,7 +549,7 @@ class InformeTests(TestCase):
 
     def test_saldo_historico_cuenta_lo_pagado_despues(self):
         pagado_hoy = self.nueva_venta(fecha=date(2026, 9, 1), estado_venta='Pagado', saldo_actual=0)
-        self.nuevo_recaudo(pagado_hoy, DIA - timedelta(days=8))
+        self.nuevo_recaudo(pagado_hoy, hace(8))
         self.nuevo_recaudo(pagado_hoy, DIA + timedelta(days=1), valor=1100)
         fila = next(f for f in self.ruta_a()['clientes']['sin_abonar'] if f['venta_id'] == pagado_hoy.id)
         self.assertEqual((fila['saldo'], fila['dias_sin_abonar']), (1100, 8))
@@ -532,7 +567,7 @@ class InformeTests(TestCase):
     def test_semana_riesgo_deduplicado_y_posibles_perdidas(self):
         self.nuevo_recaudo(self.venta, DIA)
         perdida = self.nueva_venta(fecha=date(2026, 5, 1), fecha_vencimiento=DIA - timedelta(days=40))
-        self.nuevo_recaudo(perdida, DIA - timedelta(days=61))  # 61 días sin abonar y vencido: una sola vez
+        self.nuevo_recaudo(perdida, hace(61))  # 61 días sin abonar y vencido: una sola vez
         ruta = self.semana()
         riesgo = ruta['riesgo']['actual']
         self.assertEqual((riesgo['sin_abonar_30_o_mas']['creditos'], riesgo['vencidos_con_saldo']['creditos'],

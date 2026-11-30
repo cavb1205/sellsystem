@@ -17,7 +17,7 @@ Principios:
   (índice compuesto) y las líneas base se agregan en SQL por fecha.
 """
 from collections import defaultdict
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from statistics import median
 
@@ -27,12 +27,13 @@ from rest_framework.response import Response
 
 from Gastos.models import Gasto
 from Recaudos.models import Recaudo
-from Tiendas.agente_api import _fecha_ruta, _filtrar_rutas, _n, _trabajadores, endpoint_agente
+from Tiendas.agente_api import (_fecha_ruta, _filtrar_rutas, _n, _trabajadores, dias_sin_abono_sin_domingos,
+                                endpoint_agente)
 from Tiendas.fecha_operativa import zona_horaria_tienda
 from Tiendas.models import AlertaOperativa, CambioOrdenVisita, MovimientoCaja
 from Ventas.models import AjusteVentaAdministrativo, DeclaracionPerdidaVenta, Venta
 from Ventas.calendario import calendario_venta
-from Ventas.riesgo import (DIAS_CANDIDATO_CASTIGO, calcular_cuotas_atrasadas, dias_completos_sin_abono,
+from Ventas.riesgo import (DIAS_CANDIDATO_CASTIGO, calcular_cuotas_atrasadas,
                            importe_atrasado_registrado, normalizar_plazo, umbrales_dsa)
 
 SEMANAS_BASE = 8
@@ -53,9 +54,8 @@ HITOS_VENCIDO = (1, 30, 60, 90)   # días pasados del plazo final con saldo
 # calendario de cuotas (se debe todo el saldo), así que la cadencia semanal o mensual no aplica;
 # si sigue abonando todavía se puede recuperar.
 VENCIDO_SIN_ABONAR_DIAS = 3
-# Pedido de Camilo: en esa regla el domingo no cuenta como día sin abonar (casi no se cobra).
-# Solo aplica a los vencidos; los tramos de la app siguen en días calendario.
-DIA_SIN_COBRO = 6  # date.weekday(): domingo
+# Todos los días sin abonar del informe se cuentan sin domingos (agente_api.DIA_SIN_COBRO), con
+# los mismos umbrales de la app (3/7/14, 30/60, 90): por eso aquí llegan después que en la app.
 
 INTERPRETACION = (
     'Señales para revisar, no conclusiones. Cada ruta se compara con sus propias últimas 8 semanas '
@@ -63,8 +63,10 @@ INTERPRETACION = (
     'registra_administrador=true: la ruta la registra el propio administrador, así que las '
     'correcciones hechas por él son suyas. creditos_sobre_cupo es informativo: no cambia el semáforo. '
     'dias_seguidos cuenta días trabajados consecutivos con la misma señal. '
+    'Todos los días sin abonar y de mora se cuentan sin domingos (la app cuenta días calendario, así que '
+    'aquí los tramos y el candidato a castigo llegan unos días después). '
     'VENCIDO_SIN_ABONAR: vencido con 3+ días sin abono real = posible pérdida prioritaria (criterio del informe '
-    'para todos los plazos; en esa regla dias_sin_abonar no cuenta domingos); total_vencidos_sin_abonar y saldo_vencidos_sin_abonar cuentan todos los de la ruta. Los importes de cada ruta están en su propia moneda y escala: '
+    'para todos los plazos); total_vencidos_sin_abonar y saldo_vencidos_sin_abonar cuentan todos los de la ruta. Los importes de cada ruta están en su propia moneda y escala: '
     'nunca se suman ni se comparan entre rutas.')
 RESUMIDO = ('resumido=true: las listas de clientes traen solo lo de hoy, primero los de mayor tramo y saldo; los totales '
             'son completos. Para ver todos los nombres de una ruta, pide el informe con ruta=<nombre>.')
@@ -333,7 +335,7 @@ def _dias_sin_abono_antes(venta, fecha):
     ultimo = Recaudo.objects.filter(
         tienda_id=venta.tienda_id, venta=venta, valor_recaudo__gt=0, es_renovacion=False, fecha_recaudo__lt=fecha,
     ).aggregate(f=Max('fecha_recaudo'))['f']
-    return dias_completos_sin_abono(ultimo or venta.fecha_venta, hoy=fecha)
+    return dias_sin_abono_sin_domingos(ultimo or venta.fecha_venta, fecha)
 
 
 def _creditos_nuevos(tienda, fecha, admin_id):
@@ -516,7 +518,8 @@ def _hitos(plazo):
 def _sin_abonar(tienda, fecha):
     """Créditos activos con días completos sin abono real al cierre de ``fecha``.
 
-    Mismos tramos que la app (Ventas/riesgo.UMBRALES_DSA; Diario 3/7/14). Diario usa días
+    Mismos tramos que la app (Ventas/riesgo.UMBRALES_DSA; Diario 3/7/14), pero los días se
+    cuentan sin domingos (pedido de Camilo; la app cuenta días calendario). Diario usa días
     sin abono; Semanal y Mensual usan el calendario de cuotas como ``riesgo_calendario``:
     solo cuentan si hay importe vencido y se miden en días de mora. ``cruzo_hoy``
     marca a quien llegó justo ese día a un tramo o a un hito del informe (30/60) o al
@@ -540,9 +543,13 @@ def _sin_abonar(tienda, fecha):
         referencia = v.ultimo or v.fecha_venta
         calendario = calendario_venta(v, consulta=fecha)
         if calendario is None:
-            dias = dias_completos_sin_abono(referencia, hoy=fecha + timedelta(days=1))
+            dias = dias_sin_abono_sin_domingos(referencia, fecha + timedelta(days=1))
+            dias_antes = dias_sin_abono_sin_domingos(referencia, fecha)
         elif Decimal(calendario['importe_vencido']) > 0:
-            dias = calendario['dias_mora']
+            # Días de mora desde la primera cuota impaga (como la app), sin domingos.
+            impaga = date.fromisoformat(calendario['proxima_cuota']) if calendario['proxima_cuota'] else None
+            dias = dias_sin_abono_sin_domingos(impaga, fecha + timedelta(days=1)) if impaga else calendario['dias_mora']
+            dias_antes = dias_sin_abono_sin_domingos(impaga, fecha) if impaga else max(dias - 1, 0)
         else:
             continue  # al día según su calendario (anticipo o cuota aún no vencida)
         umbral = umbrales_dsa(normalizar_plazo(v.plazo))
@@ -555,7 +562,8 @@ def _sin_abonar(tienda, fecha):
                       'tramo': 3 if dias >= umbral[2] else 2 if dias >= umbral[1] else 1,
                       'hito': max(h for h in hitos if h <= dias), 'critico_app': umbral[2],
                       'candidato_castigo': dias >= DIAS_CANDIDATO_CASTIGO,
-                      'cruzo_hoy': dias in hitos, '_desde': referencia})
+                      # Cruzó hoy un tramo o hito; el domingo no suma, así que ese día nadie cruza.
+                      'cruzo_hoy': any(dias_antes < h <= dias for h in hitos), '_desde': referencia})
     if filas:
         visitas = defaultdict(int)
         desde = {f['venta_id']: f['_desde'] for f in filas}
@@ -608,18 +616,7 @@ def _abonan_poco(tienda, fecha, excluir=()):
     return filas
 
 
-def _dias_sin_abono_sin_domingos(referencia, hoy):
-    """Jornadas completas entre ``referencia`` y ``hoy`` (abierto), sin contar ``DIA_SIN_COBRO``.
-
-    Misma convención que ``Ventas.riesgo.dias_completos_sin_abono`` (hoy sigue abierto).
-    """
-    if not referencia:
-        return 0
-    total = max(0, (hoy - referencia).days - 1)
-    inicio = referencia + timedelta(days=1)
-    semanas, resto = divmod(total, 7)
-    domingo_en_resto = (DIA_SIN_COBRO - inicio.weekday()) % 7 < resto
-    return total - semanas - (1 if domingo_en_resto else 0)
+_dias_sin_abono_sin_domingos = dias_sin_abono_sin_domingos
 
 
 def _vencidos(tienda, fecha):
@@ -701,12 +698,16 @@ def _atencion(tienda, fecha):
     abiertas = AlertaOperativa.objects.filter(tienda_id_ref=tienda.id, tipo__in=TIPOS_CARTERA, estado__in=ALERTA_ABIERTA)
     nuevas = list(abiertas.filter(creada__gte=inicio, creada__lt=fin))
     urgentes = list(abiertas.filter(severidad='critica'))
+    reales = Q(recaudo__valor_recaudo__gt=0, recaudo__es_renovacion=False, recaudo__fecha_recaudo__lte=fecha)
     ventas = {v.id: v for v in Venta.objects.filter(
-        id__in={a.venta_id_ref for a in nuevas + urgentes if a.venta_id_ref}).select_related('cliente')}
+        id__in={a.venta_id_ref for a in nuevas + urgentes if a.venta_id_ref})
+        .annotate(ultimo=Max('recaudo__fecha_recaudo', filter=reales)).select_related('cliente')}
+    # Los días de la alerta los calculó la app en días calendario: aquí se cuentan sin domingos.
+    sin_abono = lambda v: dias_sin_abono_sin_domingos(v.ultimo or v.fecha_venta, fecha + timedelta(days=1))
     fila = lambda a: {'cliente': _cliente(ventas[a.venta_id_ref]), 'venta_id': a.venta_id_ref,
                       'saldo': _n(ventas[a.venta_id_ref].saldo_actual), 'severidad': a.severidad,
                       'motivo': {'SIN_PRIMER_ABONO': 'sin primer abono', 'SEGUIMIENTO_PREVENTIVO': 'seguimiento preventivo'}
-                      .get(a.tipo, 'mora'), 'dias_sin_abono': (a.datos or {}).get('dias_sin_abono')}
+                      .get(a.tipo, 'mora'), 'dias_sin_abono': sin_abono(ventas[a.venta_id_ref])}
     nuevas = sorted((fila(a) for a in nuevas if a.venta_id_ref in ventas), key=lambda x: -PESO.get(x['severidad'], 0))
     urgentes = sorted((fila(a) for a in urgentes if a.venta_id_ref in ventas), key=lambda x: -(x['saldo'] or 0))
     terminaron = (Venta.objects.filter(tienda=tienda, estado_venta='Pagado', saldo_actual__lte=0,

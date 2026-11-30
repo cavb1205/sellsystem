@@ -85,6 +85,26 @@ def endpoint_agente(vista):
             throttle_classes([AgenteThrottle])(envoltura))))
 
 
+# Pedido de Camilo: en todo lo que entrega este agente (informe, semana, rentabilidad, cliente)
+# el domingo no cuenta como día sin abonar, porque casi no se cobra. La app (Ventas.riesgo,
+# alertas, score) sigue contando días calendario.
+DIA_SIN_COBRO = 6  # date.weekday(): domingo
+
+
+def dias_sin_abono_sin_domingos(referencia, hoy):
+    """Jornadas completas entre ``referencia`` y ``hoy`` (abierto), sin contar ``DIA_SIN_COBRO``.
+
+    Misma convención que ``Ventas.riesgo.dias_completos_sin_abono`` (hoy sigue abierto).
+    """
+    if not referencia:
+        return 0
+    total = max(0, (hoy - referencia).days - 1)
+    inicio = referencia + timedelta(days=1)
+    semanas, resto = divmod(total, 7)
+    domingo_en_resto = (DIA_SIN_COBRO - inicio.weekday()) % 7 < resto
+    return total - semanas - (1 if domingo_en_resto else 0)
+
+
 def _n(valor):
     """Decimal → número JSON (entero si no tiene centavos)."""
     monto = Decimal(str(valor or 0))
@@ -273,7 +293,8 @@ def cliente(request):
             'fecha_venta': v.fecha_venta.isoformat() if v.fecha_venta else None,
             'valor_venta': _n(v.valor_venta), 'saldo_actual': _n(v.saldo_actual), 'cuotas': v.cuotas,
             'ultimo_abono': v.ultimo_abono.isoformat() if v.ultimo_abono else None,
-            'dias_sin_abono': v.dias_sin_abono() if v.estado_venta not in ('Pagado',) else 0,
+            'dias_sin_abono': dias_sin_abono_sin_domingos(v.ultimo_abono or v.fecha_venta, fecha_operativa(v.tienda) + timedelta(days=1))
+            if v.estado_venta not in ('Pagado',) else 0,
             'sin_primer_abono': not v.tiene_abono,
         })
     return Response({'buscar': texto, 'total': len(datos), 'creditos': datos})
