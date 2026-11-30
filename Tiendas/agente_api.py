@@ -293,7 +293,8 @@ def cliente(request):
             'fecha_venta': v.fecha_venta.isoformat() if v.fecha_venta else None,
             'valor_venta': _n(v.valor_venta), 'saldo_actual': _n(v.saldo_actual), 'cuotas': v.cuotas,
             'ultimo_abono': v.ultimo_abono.isoformat() if v.ultimo_abono else None,
-            'dias_sin_abono': dias_sin_abono_sin_domingos(v.ultimo_abono or v.fecha_venta, fecha_operativa(v.tienda) + timedelta(days=1))
+            # Como la app (hoy sigue abierto), pero sin domingos.
+            'dias_sin_abono': dias_sin_abono_sin_domingos(v.ultimo_abono or v.fecha_venta, fecha_operativa(v.tienda))
             if v.estado_venta not in ('Pagado',) else 0,
             'sin_primer_abono': not v.tiene_abono,
         })

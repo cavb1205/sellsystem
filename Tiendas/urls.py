@@ -1,5 +1,5 @@
 from django.urls import path
-from . import agente_api, agente_informe, agente_rentabilidad, agente_semana, views
+from . import agente_api, agente_clientes, agente_informe, agente_rentabilidad, agente_semana, views
 from .orden_visita import recorrido_ruta
 from .suscripciones import vencer_suscripcion
 
@@ -15,6 +15,8 @@ urlpatterns = [
     path('agente/informe/', agente_informe.informe, name='agente_informe'),
     path('agente/semana/', agente_semana.semana, name='agente_semana'),
     path('agente/rentabilidad/', agente_rentabilidad.rentabilidad, name='agente_rentabilidad'),
+    path('agente/clientes/', agente_clientes.clientes, name='agente_clientes'),
+    path('agente/duplicados/', agente_clientes.duplicados, name='agente_duplicados'),
 
     
     ###TIENDA###

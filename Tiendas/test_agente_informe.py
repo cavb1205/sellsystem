@@ -530,9 +530,9 @@ class InformeTests(TestCase):
         respuesta = self.api_agente.get('/tiendas/agente/cliente/', {'buscar': v.cliente.nombres})
         self.assertEqual(respuesta.status_code, 200, respuesta.content)
         fila = next(c for c in respuesta.json()['creditos'] if c['venta_id'] == v.id)
-        self.assertEqual(fila['dias_sin_abono'],
-                         agente_informe.dias_sin_abono_sin_domingos(hace(8), hoy + timedelta(days=1)))
-        self.assertLess(fila['dias_sin_abono'], (hoy - hace(8)).days, 'descuenta al menos un domingo')
+        # Igual que la app (hoy sigue abierto: cuenta hasta ayer, el viernes DIA), menos los domingos.
+        self.assertEqual(fila['dias_sin_abono'], 8)
+        self.assertLess(fila['dias_sin_abono'], (hoy - hace(8)).days - 1, 'descuenta al menos un domingo')
 
     def test_vencido_semanal_sin_domingos_igual(self):
         semanal = self.nueva_venta(fecha=date(2026, 6, 1), fecha_vencimiento=date(2026, 9, 20), plazo='Semanal')
