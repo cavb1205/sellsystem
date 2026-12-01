@@ -8,17 +8,24 @@ Jarvis): interés cobrado con la regla de la app (capital primero), gastos de op
 extraordinarios detectados, pérdidas declaradas, capital en cartera y caja. Devuelve solo las
 cifras: NO expone el retiro sugerido, la rentabilidad mínima, el veredicto ni las señales, que
 son criterios personales del dueño de la plataforma y no recomendaciones para los clientes.
+
+``caja`` cuadra las últimas 4 semanas con la bitácora de caja (``MovimientoCaja``): caja al
+inicio + entradas − salidas = caja al final, por el día en que el dinero se movió (puede diferir
+un poco de ``flujo_caja``, que usa la fecha de cada registro). Incluye la caja ociosa: cuántos
+días de cobro (sin domingos) hay en caja al final y en promedio al cierre de cada día.
 Solo lectura.
 """
 import datetime
+from decimal import Decimal
 
 from rest_framework import status
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 
+from Tiendas.agente_api import DIA_SIN_COBRO
 from Tiendas.agente_rentabilidad import SEMANAS_SERIE, rentabilidad_ruta
-from Tiendas.fecha_operativa import fecha_operativa, nombre_zona_horaria
-from Tiendas.models import Tienda
+from Tiendas.fecha_operativa import fecha_operativa, nombre_zona_horaria, zona_horaria_tienda
+from Tiendas.models import MovimientoCaja, Tienda
 from Tiendas.permissions import requiere_administrador_tienda
 
 CAMPOS_PERIODO = ('cobrado', 'interes_cobrado', 'capital_recuperado', 'gastos_operacion', 'gastos_extraordinarios',
@@ -28,8 +35,84 @@ CAMPOS_PERIODO = ('cobrado', 'interes_cobrado', 'capital_recuperado', 'gastos_op
 CAMPOS_SERIE = ('hasta', 'interes_cobrado', 'gastos_operacion', 'gastos_extraordinarios', 'utilidad_operativa')
 
 
+DIAS_CUADRE = 28
+CERO = Decimal('0')
+# tipo de la bitácora → línea del cuadre (las salidas se informan en positivo).
+ENTRADAS = {'RECAUDO': 'cobrado', 'APORTE': 'aportes'}
+SALIDAS = {'VENTA': 'prestado', 'GASTO': 'gastos', 'UTILIDAD': 'retiros'}
+
+
 def _periodo(datos):
     return {campo: datos.get(campo) for campo in CAMPOS_PERIODO}
+
+
+def _n(valor):
+    return None if valor is None else float(Decimal(valor).quantize(Decimal('0.01')))
+
+
+def _inicio_dia(tienda, fecha):
+    return datetime.datetime.combine(fecha, datetime.time.min, tzinfo=zona_horaria_tienda(tienda))
+
+
+def cuadre_caja(tienda, hasta):
+    """Cuadre de caja y caja ociosa de los 28 días que terminan en ``hasta``, según la bitácora."""
+    desde = hasta - datetime.timedelta(days=DIAS_CUADRE - 1)
+    zona = zona_horaria_tienda(tienda)
+    inicio, fin = _inicio_dia(tienda, desde), _inicio_dia(tienda, hasta + datetime.timedelta(days=1))
+    base = MovimientoCaja.objects.filter(tienda=tienda)
+    primero = base.filter(creado_en__lt=fin).order_by('creado_en', 'id').values_list('creado_en', flat=True).first()
+    salida = {'desde': desde.isoformat(), 'hasta': hasta.isoformat(), 'sin_historial': primero is None}
+    if primero is None:
+        return salida
+    historial_desde = primero.astimezone(zona).date()
+    inicial = base.filter(creado_en__lt=inicio).order_by('-creado_en', '-id') \
+        .values_list('saldo_posterior', flat=True).first()
+    movimientos = list(base.filter(creado_en__gte=inicio, creado_en__lt=fin).order_by('creado_en', 'id')
+                       .values_list('creado_en', 'tipo', 'accion', 'delta', 'saldo_anterior', 'saldo_posterior'))
+    if inicial is None:  # la bitácora empezó dentro del período
+        inicial = movimientos[0][4] if movimientos else CERO
+    lineas = {c: CERO for c in (*ENTRADAS.values(), *SALIDAS.values(), 'ajustes')}
+    correcciones, n_correcciones, cierre_por_dia = CERO, 0, {}
+    for creado, tipo, accion, delta, _antes, despues in movimientos:
+        if tipo in ENTRADAS:
+            lineas[ENTRADAS[tipo]] += delta
+        elif tipo in SALIDAS:
+            lineas[SALIDAS[tipo]] -= delta
+        else:
+            lineas['ajustes'] += delta
+        if accion != 'CREACION':
+            correcciones += delta
+            n_correcciones += 1
+        cierre_por_dia[creado.astimezone(zona).date()] = despues
+    final = movimientos[-1][5] if movimientos else inicial
+    variacion = sum((m[3] for m in movimientos), CERO)
+    # Caja al cierre de cada día desde que hay bitácora; días de cobro sin domingos.
+    cierres, saldo, dia = [], inicial, max(desde, historial_desde)
+    primer_dia = dia
+    while dia <= hasta:
+        saldo = cierre_por_dia.get(dia, saldo)
+        cierres.append(saldo)
+        dia += datetime.timedelta(days=1)
+    dias_cobro = sum(1 for k in range((hasta - primer_dia).days + 1)
+                     if (primer_dia + datetime.timedelta(days=k)).weekday() != DIA_SIN_COBRO)
+    cobro_diario = lineas['cobrado'] / dias_cobro if dias_cobro and lineas['cobrado'] > 0 else None
+    promedio = sum(cierres, CERO) / len(cierres) if cierres else None
+    dias_en_caja = lambda caja: (float((Decimal(caja) / cobro_diario).quantize(Decimal('0.1')))
+                                 if cobro_diario and caja is not None else None)
+    salida.update({
+        'historial_desde': historial_desde.isoformat(), 'parcial': historial_desde > desde,
+        'inicial': _n(inicial), 'final': _n(final),
+        'entradas': {c: _n(lineas[c]) for c in ENTRADAS.values()},
+        'salidas': {c: _n(lineas[c]) for c in SALIDAS.values()},
+        'ajustes': _n(lineas['ajustes']), 'variacion': _n(variacion),
+        'correcciones': {'movimientos': n_correcciones, 'neto': _n(correcciones)},
+        'diferencia': _n(final - inicial - variacion), 'cuadra': final - inicial - variacion == 0,
+        'ociosa': {'dias_de_cobro': dias_cobro, 'cobro_diario_promedio': _n(cobro_diario),
+                   'caja_promedio_al_cierre': _n(promedio),
+                   'dias_de_cobro_en_caja_al_final': dias_en_caja(final),
+                   'dias_de_cobro_en_caja_promedio': dias_en_caja(promedio)},
+    })
+    return salida
 
 
 def construir_reporte(tienda, hasta, hoy):
@@ -51,6 +134,7 @@ def construir_reporte(tienda, hasta, hoy):
         'gastos_extraordinarios': r['gastos_extraordinarios'],
         'ajustes_caja_como_gasto': r['ajustes_caja_como_gasto'],
         'gastos_operacion_por_tipo': r['gastos_operacion_por_tipo'],
+        'caja': cuadre_caja(tienda, hasta),
     }
 
 

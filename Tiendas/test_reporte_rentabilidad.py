@@ -1,6 +1,6 @@
 """Reporte de rentabilidad de la app (datos ficticios, SQLite, sin red). Hoy en la ruta: 2026-10-10."""
 import json
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 from django.contrib.auth.models import User
 from django.test import TestCase, override_settings
@@ -90,3 +90,63 @@ class ReporteRentabilidadTests(TestCase):
         self.consultar()
         self.assertEqual((Recaudo.objects.count(), Venta.objects.count(), MovimientoCaja.objects.count(),
                           Gasto.objects.count()), antes)
+
+
+@override_settings(ROOT_URLCONF=__name__)
+class CuadreCajaTests(TestCase):
+    """Bitácora ficticia; ventana 2026-09-12 → 2026-10-09 en America/Santiago (UTC−3 en esas fechas)."""
+
+    def setUp(self):
+        fixtures.SuscripcionesTests.setUp(self)
+        self.api = APIClient()
+        self.api.force_authenticate(self.admin)
+        self.saldo = 0
+        for cuando, tipo, accion, delta in (
+            ('2026-09-01T15:00Z', 'RECAUDO', 'CREACION', 1000),   # antes del período
+            ('2026-09-15T15:00Z', 'VENTA', 'CREACION', -600),
+            ('2026-09-20T15:00Z', 'RECAUDO', 'CREACION', 480),    # domingo: entra igual a la caja
+            ('2026-09-20T16:00Z', 'RECAUDO', 'REVERSA', -30),
+            ('2026-10-05T15:00Z', 'GASTO', 'CREACION', -30),
+            ('2026-10-07T15:00Z', 'UTILIDAD', 'CREACION', -40),
+            ('2026-10-08T15:00Z', 'APORTE', 'CREACION', 100),
+            ('2026-10-10T02:30Z', 'AJUSTE', 'AJUSTE', 5),         # 9 de octubre, 23:30 en la ruta
+            ('2026-10-10T15:00Z', 'RECAUDO', 'CREACION', 50),     # después del período
+        ):
+            self.mover(cuando, tipo, accion, delta)
+
+    def mover(self, cuando, tipo, accion, delta):
+        m = MovimientoCaja.objects.create(tienda=self.ruta, tienda_nombre='Ruta A', tipo=tipo, accion=accion, delta=delta,
+                                          saldo_anterior=self.saldo, saldo_posterior=self.saldo + delta)
+        self.saldo += delta
+        MovimientoCaja.objects.filter(pk=m.pk).update(creado_en=datetime.fromisoformat(cuando.replace('Z', '+00:00')))
+
+    def caja(self):
+        res = self.api.get(f'/tiendas/reportes/rentabilidad/2026-10-09/t/{self.ruta.pk}/')
+        self.assertEqual(res.status_code, 200, res.data)
+        return res.data['caja']
+
+    def test_cuadra_inicio_entradas_salidas_y_final(self):
+        c = self.caja()
+        self.assertEqual((c['desde'], c['hasta'], c['parcial'], c['sin_historial']), ('2026-09-12', '2026-10-09', False, False))
+        self.assertEqual((c['inicial'], c['final'], c['variacion']), (1000, 885, -115))
+        self.assertEqual(c['entradas'], {'cobrado': 450, 'aportes': 100})
+        self.assertEqual(c['salidas'], {'prestado': 600, 'gastos': 30, 'retiros': 40})
+        self.assertEqual((c['ajustes'], c['correcciones']), (5, {'movimientos': 2, 'neto': -25}))
+        self.assertEqual((c['cuadra'], c['diferencia']), (True, 0))
+
+    def test_caja_ociosa_en_dias_de_cobro_sin_domingos(self):
+        o = self.caja()['ociosa']
+        self.assertEqual((o['dias_de_cobro'], o['cobro_diario_promedio']), (24, 18.75))
+        self.assertEqual(o['dias_de_cobro_en_caja_al_final'], 47.2)          # 885 / 18,75
+        self.assertEqual(o['caja_promedio_al_cierre'], 783.39)               # 21.935 / 28 días
+        self.assertEqual(o['dias_de_cobro_en_caja_promedio'], 41.8)
+
+    def test_historial_que_empieza_dentro_del_periodo(self):
+        MovimientoCaja.objects.filter(creado_en__lt=datetime(2026, 9, 12, tzinfo=timezone.utc)).delete()
+        c = self.caja()
+        self.assertEqual((c['parcial'], c['historial_desde'], c['inicial'], c['final']), (True, '2026-09-15', 1000, 885))
+        self.assertEqual(c['ociosa']['dias_de_cobro'], 22)
+
+    def test_ruta_sin_bitacora(self):
+        MovimientoCaja.objects.all().delete()
+        self.assertEqual(self.caja(), {'desde': '2026-09-12', 'hasta': '2026-10-09', 'sin_historial': True})
