@@ -22,7 +22,7 @@ class IsAuthenticatedOperativo(IsAuthenticated):
         if modulo == 'Tiendas':
             # Los detalles/listados de membresía y las solicitudes siguen
             # disponibles para consultar el estado y renovar.
-            operativas = ('dashboard_movimientos', 'cierre_resumen_movimientos',
+            operativas = ('dashboard_movimientos', 'dashboard_alertas', 'cierre_resumen_movimientos',
                 'reporte_utilidad_diario', 'reporte_cobranza', 'reporte_rentabilidad', 'reporte_mora', 'reporte_cosechas', 'get_cierres_caja',
                 'list_movimientos_caja', 'get_caja_anterior', 'post_cierre_caja',
                 'delete_cierre_caja', 'auditoria_inconsistencias_tienda', 'recorrido_ruta',
