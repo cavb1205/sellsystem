@@ -26,7 +26,6 @@ urlpatterns = [
     path('detail/admin/<str:pk>/', views.get_tienda_membresia_admin, name='tienda_membresia_admin'),
     path('dashboard/movimientos/<str:date1>/<str:date2>/t/<str:tienda_id>/', views.dashboard_movimientos, name='dashboard_movimientos'),
     path('cierre/resumen/<str:fecha>/t/<str:tienda_id>/', views.cierre_resumen_movimientos, name='cierre_resumen_movimientos'),
-    path('reportes/comparativo/<str:inicio_a>/<str:fin_a>/<str:inicio_b>/<str:fin_b>/t/<str:tienda_id>/', views.comparativo_mensual, name='comparativo_mensual'),
     path('reportes/utilidad/<str:date1>/<str:date2>/t/<str:tienda_id>/', views.reporte_utilidad_diario, name='reporte_utilidad_diario'),
     path('reportes/cobranza/<str:inicio>/<str:fin>/t/<str:tienda_id>/', reporte_cobranza.reporte_cobranza, name='reporte_cobranza'),
     path('reportes/rentabilidad/<str:fecha>/t/<str:tienda_id>/', reporte_rentabilidad.reporte_rentabilidad, name='reporte_rentabilidad'),
