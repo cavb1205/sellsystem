@@ -63,6 +63,7 @@ def _metricas_dashboard_tienda(tienda_id):
     hoy = fecha_operativa(tienda)
     ventas = list(Venta.objects.filter(tienda_id=tienda_id).values(
         'fecha_venta', 'valor_venta', 'interes', 'estado_venta', 'saldo_actual',
+        'tipo_origen', 'origen_renovacion_id',
     ))
 
     def ventas_en(predicate):
@@ -101,10 +102,30 @@ def _metricas_dashboard_tienda(tienda_id):
     aportes = movimiento_metricas(Aporte)
     gastos = movimiento_metricas(Gasto)
     utilidades = movimiento_metricas(Utilidad)
+    # Lo cobrado hoy: sin el recaudo que cierra un crédito al renovarlo (no entra plata).
     recaudos_dia = Recaudo.objects.filter(
         tienda_id=tienda_id,
         fecha_recaudo=hoy,
+        es_renovacion=False,
     ).aggregate(total=Sum('valor_recaudo'))['total'] or 0
+
+    # Cifras con las reglas de los reportes (Tiendas/dashboard_datos.py): interés cobrado con
+    # capital primero, prestado nuevo separado de las renovaciones y capital perdido declarado.
+    from Tiendas.dashboard_datos import interes_cobrado_periodos, perdidas_capital
+    interes_cobrado = interes_cobrado_periodos(tienda_id, hoy)
+    perdidas_cap = perdidas_capital(tienda_id, hoy)
+
+    def es_renovacion(venta):
+        return venta['tipo_origen'] == 'Renovacion' or venta['origen_renovacion_id'] is not None
+
+    def nuevas_y_renovadas(rows):
+        nuevas = _sum_values(v['valor_venta'] for v in rows if not es_renovacion(v))
+        renovadas = _sum_values(v['valor_venta'] for v in rows if es_renovacion(v))
+        return nuevas, renovadas
+
+    nuevas_dia, renovadas_dia = nuevas_y_renovadas(ventas_dia)
+    nuevas_mes, renovadas_mes = nuevas_y_renovadas(ventas_mes)
+    nuevas_ano, renovadas_ano = nuevas_y_renovadas(ventas_ano)
 
     saldo_cobrable = _sum_values(
         venta['saldo_actual']
@@ -154,6 +175,21 @@ def _metricas_dashboard_tienda(tienda_id):
         'ventas_netas_ano': total_ventas(ventas_ano),
         'perdidas_ano': perdidas_ano,
         'utilidad_estimada_ano': utilidad_estimada(ventas_ano),
+        # Alineadas con Reportes (ver Tiendas/dashboard_datos.py).
+        'fecha_operativa': hoy.isoformat(),
+        'interes_cobrado_dia': interes_cobrado['dia'],
+        'interes_cobrado_mes': interes_cobrado['mes'],
+        'interes_cobrado_ano': interes_cobrado['ano'],
+        'interes_cobrado_total': interes_cobrado['total'],
+        'ventas_nuevas_dia': nuevas_dia,
+        'ventas_nuevas_mes': nuevas_mes,
+        'ventas_nuevas_ano': nuevas_ano,
+        'renovaciones_dia': renovadas_dia,
+        'renovaciones_mes': renovadas_mes,
+        'renovaciones_ano': renovadas_ano,
+        'perdidas_capital_mes': perdidas_cap['mes'],
+        'perdidas_capital_ano': perdidas_cap['ano'],
+        'perdidas_capital_total': perdidas_cap['total'],
     }
 
 
@@ -1279,7 +1315,18 @@ def dashboard_movimientos(request, date1, date2, tienda_id=None):
         'cliente__apellidos',
         'valor_venta',
         'fecha_venta',
+        'tipo_origen',
+        'origen_renovacion_id',
     )
+
+    # Abonos reales agrupados por día (uno por jornada en el listado; sin renovaciones).
+    from Recaudos.models import Recaudo
+    abonos = Recaudo.objects.filter(
+        tienda_id=tienda.id,
+        fecha_recaudo__range=[date1, date2],
+        es_renovacion=False,
+        valor_recaudo__gt=0,
+    ).values('fecha_recaudo').annotate(total=Sum('valor_recaudo'), cantidad=Count('id')).order_by('fecha_recaudo')
 
     return Response({
         'aportes': list(aportes),
@@ -1302,8 +1349,14 @@ def dashboard_movimientos(request, date1, date2, tienda_id=None):
                 },
                 'valor_venta': venta['valor_venta'],
                 'fecha_venta': venta['fecha_venta'],
+                # Una renovación refinancia el saldo: no saca plata de la caja.
+                'es_renovacion': venta['tipo_origen'] == 'Renovacion' or venta['origen_renovacion_id'] is not None,
             }
             for venta in ventas
+        ],
+        'abonos': [
+            {'fecha': a['fecha_recaudo'], 'total': a['total'], 'cantidad': a['cantidad']}
+            for a in abonos
         ],
     }, status=status.HTTP_200_OK)
 
