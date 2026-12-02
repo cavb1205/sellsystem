@@ -49,9 +49,9 @@ class ReporteCosechasTests(TestCase):
         c = self.cosechas()['2026-10']
         n = c['nuevos']
         self.assertTrue(c['en_curso'])
-        self.assertEqual((n['creditos'], n['capital'], n['cobrado'], n['capital_recuperado'], n['capital_en_mora']),
+        self.assertEqual((n['creditos'], n['capital'], n['cobrado'], n['capital_recuperado'], n['capital_dejo_de_pagar']),
                          (1, '1000.00', '100.00', '100.00', '900.00'))
-        self.assertEqual((n['pct']['recuperado'], n['pct']['en_riesgo'], n['pct']['pendiente']), (10.0, 90.0, 90.0))
+        self.assertEqual((n['pct']['recuperado'], n['pct']['con_atraso'], n['pct']['pendiente']), (10.0, 90.0, 90.0))
         self.assertEqual((n['interes_cobrado'], n['resultado'], n['saldo_activo']), ('0.00', '0.00', '1100.00'))
         self.assertEqual(c['renovaciones']['creditos'], 0)
         self.assertIsNone(c['renovaciones']['pct']['recuperado'])
@@ -87,9 +87,9 @@ class ReporteCosechasTests(TestCase):
         descuento = self.credito(date(2026, 8, 2), 1000, 0, 'Pagado')
         self.abonar(descuento, date(2026, 8, 20), 800)
         n = self.cosechas()['2026-08']['nuevos']
-        self.assertEqual((n['capital_vencido'], n['capital_en_mora'], n['capital_otros_cerrados']),
+        self.assertEqual((n['capital_vencido'], n['capital_dejo_de_pagar'], n['capital_otros_cerrados']),
                          ('500.00', '0.00', '200.00'))
-        self.assertEqual((n['pct']['en_riesgo'], n['pct']['perdido'], n['resultado']), (33.3, 13.3, '-200.00'))
+        self.assertEqual((n['pct']['con_atraso'], n['pct']['perdido'], n['resultado']), (33.3, 13.3, '-200.00'))
 
     def test_el_capital_se_reparte_completo(self):
         self.test_renovacion_cierra_la_cosecha_vieja_y_cuenta_aparte_en_la_nueva()
