@@ -597,6 +597,17 @@ class InformeTests(TestCase):
         self.assertEqual((s['alertas_sin_revisar'], s['morosos_sin_visita_en_la_semana']), (1, 1))
         self.assertEqual(ruta['cosecha_sin_dato_de_quien_presto']['creditos'], 1, 'creado_por nulo no se atribuye')
 
+    def test_semana_no_cuenta_como_atendidas_las_cerradas_por_credito_pagado(self):
+        from Tiendas.alertas_operativas import MOTIVO_CREDITO_PAGADO
+        cuando = datetime(2026, 10, 8, 18, tzinfo=CHILE)
+        revisada = AlertaOperativa.objects.create(tipo='VENTA_CON_ALERTAS', severidad='alta', clave_dedupe='a1',
+            titulo='x', detalle='x', tienda_id_ref=self.ruta.id, venta_id_ref=self.venta.id, estado='revisada')
+        sola = AlertaOperativa.objects.create(tipo='VENTA_CON_ALERTAS', severidad='alta', clave_dedupe='a2',
+            titulo='x', detalle='x', tienda_id_ref=self.ruta.id, venta_id_ref=self.venta.id, estado='resuelta',
+            datos={'resolucion': {'automatica': True, 'motivo': MOTIVO_CREDITO_PAGADO}})
+        AlertaOperativa.objects.filter(pk__in=[revisada.pk, sola.pk]).update(actualizada=cuando)
+        self.assertEqual(self.semana()['supervision']['alertas_atendidas_semana'], 1)
+
     def test_semana_no_escribe_ni_expone_datos(self):
         antes = (Venta.objects.count(), Recaudo.objects.count(), MovimientoCaja.objects.count())
         cuerpo = json.dumps(self.api_agente.get('/tiendas/agente/semana/').json())

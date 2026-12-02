@@ -22,6 +22,7 @@ from Tiendas.agente_informe import (
     HITOS_INFORME, _abonan_poco, _abonos_tarde, _activos_al, _con_saldo_al, _gastos, _nombre,
     _registra_administrador, _sin_abonar, _sobre_cupo_por_trabajador, _vencidos, _ventana,
 )
+from Tiendas.alertas_operativas import MOTIVO_CREDITO_PAGADO
 from Tiendas.models import AlertaOperativa, MovimientoCaja
 from Ventas.models import DeclaracionPerdidaVenta, Venta
 
@@ -171,11 +172,14 @@ def _supervision(tienda, desde, hasta, sin_abonar):
         tienda=tienda, venta_id__in=[f['venta_id'] for f in morosos], es_renovacion=False,
         fecha_recaudo__gte=desde, fecha_recaudo__lte=hasta).values_list('venta_id', flat=True))
     sin_visita = sorted((f for f in morosos if f['venta_id'] not in visitados), key=lambda f: -(f['saldo'] or 0))
+    atendidas = alertas.filter(actualizada__gte=inicio, actualizada__lt=fin).exclude(estado='nueva')
+    # Las cerradas solas al pagarse el crédito no son trabajo de una persona (resta explícita: un
+    # exclude sobre la clave JSON también descartaría las alertas que no la tienen).
     return {
         'alertas_sin_revisar': alertas.filter(estado='nueva').count(),
         'alertas_nuevas_semana': alertas.filter(creada__gte=inicio, creada__lt=fin).count(),
-        'alertas_atendidas_semana': alertas.filter(actualizada__gte=inicio, actualizada__lt=fin)
-                                           .exclude(estado='nueva').count(),
+        'alertas_atendidas_semana': atendidas.count()
+                                    - atendidas.filter(datos__resolucion__motivo=MOTIVO_CREDITO_PAGADO).count(),
         'morosos': len(morosos),
         'morosos_sin_visita_en_la_semana': len(sin_visita),
         'morosos_sin_visita': [{k: f[k] for k in ('cliente', 'venta_id', 'dias_sin_abonar', 'saldo')}

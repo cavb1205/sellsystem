@@ -37,6 +37,9 @@ TIPOS_ALERTA_CARTERA = (
     'SIN_PRIMER_ABONO',
 )
 ESTADOS_ALERTA_ABIERTA = ('nueva', 'revisada')
+# Motivo del cierre automático de VENTA_CON_ALERTAS al pagarse el crédito (no es una revisión humana:
+# agente_semana no lo cuenta como alerta atendida).
+MOTIVO_CREDITO_PAGADO = 'Crédito pagado'
 
 
 def _dinero(valor):
@@ -494,7 +497,7 @@ def resolver_avisos_de_ventas_pagadas(rutas=None, venta=None):
             tienda_id__in=ruta_ids, estado_venta='Pagado').values('id'))
     resueltas = 0
     for alerta in abiertas:
-        _resolver_alerta_cartera(alerta, 'Crédito pagado')
+        _resolver_alerta_cartera(alerta, MOTIVO_CREDITO_PAGADO)
         resueltas += 1
     return resueltas
 
