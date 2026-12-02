@@ -6,15 +6,12 @@
   f(a) = min(max(a − capital, 0), interés pactado). Una sola consulta agrupada por crédito.
 - ``perdidas_capital``: capital no recuperado. Mes y año por fecha de declaración (como
   Rentabilidad); el total, de todos los créditos en pérdida con su saldo de capital actual.
-- ``dashboard_alertas``: la lista "Atención" del dashboard en cuatro grupos que no se cruzan:
-  vencidos (pasaron su fecha final), dejaron de pagar (días sin abono, sin domingos, desde el
-  primer tramo de la app), atrasados (van atrasados en cuotas pero siguen abonando, con la misma
-  regla ``riesgo_cartera`` de /ventas/activas y del reporte de Cartera) y por terminar (al día, con
-  3 cuotas o menos). Vencidos + dejaron de pagar + atrasados = créditos en mora de Cartera.
-  Cada grupo trae la lista exacta de créditos para que el número siempre coincida.
+- ``dashboard_alertas``: la lista "Atención" del dashboard con los grupos de
+  ``Tiendas/clasificacion_cartera.py`` (la misma clasificación de Cartera, Evolución de la mora y
+  Cosechas): vencidos, dejaron de pagar, atrasados (deben 1 cuota o más pero siguen abonando), al
+  día y, dentro de al día, por terminar (3 cuotas o menos). Cada grupo trae sus créditos exactos.
 Solo lectura.
 """
-import math
 from decimal import Decimal
 
 from django.db.models import Q, Sum
@@ -24,7 +21,7 @@ from rest_framework.response import Response
 
 from Recaudos.models import Recaudo
 from Tiendas.agente_api import dias_sin_abono_sin_domingos
-from Tiendas.agente_informe import _activos_al, _con_saldo_al, _sin_abonar, _vencidos
+from Tiendas.clasificacion_cartera import clasificar_cartera
 from Tiendas.fecha_operativa import fecha_operativa
 from Tiendas.models import Tienda
 from Tiendas.permissions import requiere_acceso_tienda
@@ -80,98 +77,53 @@ def _medida(filas):
     return {'creditos': len(filas), 'saldo': sum((Decimal(str(f['saldo'] or 0)) for f in filas), CERO)}
 
 
-def _dec(valor):
-    return Decimal(str(valor if valor not in (None, '') else 0))
-
-
-def _nombre(cliente):
-    if isinstance(cliente, dict):
-        return f"{cliente.get('nombres') or ''} {cliente.get('apellidos') or ''}".strip() or 'Sin nombre'
-    return cliente or 'Sin nombre'
-
-
 def grupos_cartera(tienda, hoy):
-    """Los cuatro grupos de "Atención" con sus créditos (ver docstring del módulo)."""
-    from Ventas.serializers import VentaListaSerializer
-    from Ventas.views import _anotar_ventas_lista
-
-    vencidos = _vencidos(tienda, hoy)
-    ids_vencidos = {f['venta_id'] for f in vencidos}
-    dejaron = [f for f in _sin_abonar(tienda, hoy) if f['venta_id'] not in ids_vencidos]
-    ids_dejaron = {f['venta_id'] for f in dejaron}
-    activas = _anotar_ventas_lista(
-        Venta.objects.filter(tienda=tienda).exclude(estado_venta__in=('Pagado', 'Perdida')), consulta=hoy)
-    atrasados, por_terminar, con_saldo = [], [], 0
-    for f in VentaListaSerializer(activas, many=True).data:
-        saldo = _dec(f['saldo_actual'])
-        if saldo <= 0:
-            continue
-        con_saldo += 1
-        if f['id'] in ids_vencidos or f['id'] in ids_dejaron:
-            continue
-        riesgo = f['riesgo_cartera'] or {}
-        base = {'venta_id': f['id'], 'cliente': _nombre(f['cliente']), 'saldo': saldo, 'plazo': f['plazo']}
-        if riesgo.get('en_mora'):
-            calendario = f.get('calendario_pago') or {}
-            importe = f.get('importe_atrasado_estimado')
-            if importe is None:
-                importe = calendario.get('importe_vencido')
-            atrasados.append({**base, 'cuotas_atrasadas': float(riesgo.get('cuotas_atrasadas') or 0),
-                              'importe_atrasado': _dec(importe), 'sin_primer_abono': _dec(f['total_abonado']) <= 0,
-                              'dias_sin_abono': riesgo.get('dias_sin_abono') or 0})
-            continue
-        cuota = _dec(f['valor_cuota'])
-        fin = f.get('fecha_vencimiento')
-        restantes = math.ceil(saldo / cuota) if cuota > 0 else None
-        if restantes is not None and restantes <= CUOTAS_POR_TERMINAR and (not fin or str(fin) >= hoy.isoformat()):
-            por_terminar.append({**base, 'cuotas_restantes': restantes, 'fecha_final': str(fin) if fin else None})
-
-    def grupo(filas, **extra):
-        return {**_medida(filas), **extra, 'items': filas}
-
-    vencidos_items = sorted(({'venta_id': f['venta_id'], 'cliente': _nombre(f['cliente']), 'saldo': _dec(f['saldo']),
-                              'plazo': f['plazo'], 'dias_desde_el_final': f['dias_pasado_el_plazo'],
-                              'dias_sin_abonar': f['dias_sin_abonar'], 'sin_abonar': bool(f['posible_perdida'])}
-                             for f in vencidos), key=lambda x: (not x['sin_abonar'], -x['saldo']))
-    dejaron_items = sorted(({'venta_id': f['venta_id'], 'cliente': _nombre(f['cliente']), 'saldo': _dec(f['saldo']),
-                             'plazo': f['plazo'], 'dias_sin_abonar': f['dias_sin_abonar'],
-                             'sin_primer_abono': bool(f['sin_primer_abono'])}
-                            for f in dejaron), key=lambda x: -x['dias_sin_abonar'])
-    atrasados.sort(key=lambda x: (-x['cuotas_atrasadas'], -x['saldo']))
-    por_terminar.sort(key=lambda x: (x['cuotas_restantes'], -x['saldo']))
+    """Los grupos de "Atención" con sus créditos, desde la clasificación única de la cartera."""
+    filas = clasificar_cartera(tienda, hoy)
+    del_grupo = lambda g: [f for f in filas if f['grupo'] == g]
+    vencidos = sorted(del_grupo('vencido'), key=lambda x: (not x['sin_abonar'], -x['saldo']))
+    dejaron = sorted(del_grupo('dejo_de_pagar'), key=lambda x: -x['dias_sin_abonar'])
+    atrasados = sorted(del_grupo('atrasado'), key=lambda x: (-x['cuotas_atrasadas'], -x['saldo']))
+    al_dia = sorted(del_grupo('al_dia'), key=lambda x: -x['saldo'])
+    por_terminar = sorted((f for f in al_dia if f['cuotas_restantes'] is not None
+                           and f['cuotas_restantes'] <= CUOTAS_POR_TERMINAR
+                           and (not f['fecha_final'] or f['fecha_final'] >= hoy.isoformat())),
+                          key=lambda x: (x['cuotas_restantes'], -x['saldo']))
     # Último día con algún registro de cobro (abono o visita) en la ruta: si pasan días sin
     # registros, "dejaron de pagar" puede ser solo cobros sin registrar.
     ultimo = Recaudo.objects.filter(tienda=tienda, es_renovacion=False, fecha_recaudo__lte=hoy) \
         .order_by('-fecha_recaudo').values_list('fecha_recaudo', flat=True).first()
+
+    def grupo(items, **extra):
+        return {**_medida(items), **extra, 'items': items}
+
     return {
         'ultimo_registro': ultimo.isoformat() if ultimo else None,
         # Días de cobro completos (sin domingos) sin ningún registro; hoy no cuenta porque sigue abierto.
         'dias_sin_registros': dias_sin_abono_sin_domingos(ultimo, hoy) if ultimo else None,
-        'creditos_activos': con_saldo,
-        'con_seguimiento': len(vencidos_items) + len(dejaron_items) + len(atrasados),
-        'vencidos': grupo(vencidos_items, sin_abonar=sum(1 for x in vencidos_items if x['sin_abonar'])),
-        'dejaron_de_pagar': grupo(dejaron_items),
+        'creditos_activos': len(filas),
+        'con_seguimiento': len(vencidos) + len(dejaron) + len(atrasados),
+        'vencidos': grupo(vencidos, sin_abonar=sum(1 for x in vencidos if x['sin_abonar'])),
+        'dejaron_de_pagar': grupo(dejaron),
         'atrasados': grupo(atrasados, importe_atrasado=sum((x['importe_atrasado'] for x in atrasados), CERO)),
         'por_terminar': grupo(por_terminar),
+        'al_dia': grupo(al_dia),
     }
 
 
 def alertas_cartera(tienda, hoy):
-    vencidos = _vencidos(tienda, hoy)
-    ids_vencidos = {f['venta_id'] for f in vencidos}
-    en_mora = [f for f in _sin_abonar(tienda, hoy) if f['venta_id'] not in ids_vencidos]
-    cartera = list(_con_saldo_al(_activos_al(tienda, hoy)))
-    saldo_cartera = sum((Decimal(v.saldo_actual) for v in cartera), CERO)
-    pct = lambda saldo: float((saldo / saldo_cartera * 100).quantize(Decimal('0.1'))) if saldo_cartera else None
-    v, m = _medida(vencidos), _medida(en_mora)
-    m30 = _medida([f for f in en_mora if f['dias_sin_abonar'] > MAS_DE])
+    grupos = grupos_cartera(tienda, hoy)
+    total = sum((grupos[k]['saldo'] for k in ('vencidos', 'dejaron_de_pagar', 'atrasados', 'al_dia')), CERO)
+    pct = lambda saldo: float((saldo / total * 100).quantize(Decimal('0.1'))) if total else None
+    v, m = grupos['vencidos'], grupos['dejaron_de_pagar']
+    m30 = _medida([f for f in m['items'] if f['dias_sin_abonar'] > MAS_DE])
     return {
         'version': 1, 'hoy': hoy.isoformat(),
-        'cartera': {'creditos': len(cartera), 'saldo': saldo_cartera},
+        'cartera': {'creditos': grupos['creditos_activos'], 'saldo': total},
         # Resumen anterior (vencidos / dejaron de pagar), se conserva por compatibilidad.
-        'vencidos': {**v, 'pct': pct(v['saldo'])},
-        'en_mora': {**m, 'pct': pct(m['saldo']), 'mas_30': m30},
-        'grupos': grupos_cartera(tienda, hoy),
+        'vencidos': {'creditos': v['creditos'], 'saldo': v['saldo'], 'pct': pct(v['saldo'])},
+        'en_mora': {'creditos': m['creditos'], 'saldo': m['saldo'], 'pct': pct(m['saldo']), 'mas_30': m30},
+        'grupos': grupos,
     }
 
 

@@ -35,33 +35,45 @@ class ReporteMoraTests(TestCase):
         self.assertEqual(res.status_code, 200, res.data)
         return res.data['fotos'][0]
 
-    def tramo(self, foto, clave):
-        return next(t for t in foto['tramos'] if t['clave'] == clave)
+    def grupo(self, foto, clave):
+        return foto['grupos'][clave]
 
-    def test_credito_sin_abonar_cae_en_su_tramo(self):
+    def test_credito_sin_abonar_es_dejo_de_pagar(self):
         f = self.foto()
-        # Del 2026-10-03 al 09 sin abono: 7 días menos el domingo = 6 → tramo de hasta 7 días.
-        self.assertEqual(self.tramo(f, 'hasta_7')['creditos'], 1)
-        self.assertEqual((f['cartera']['saldo'], f['en_mora']['saldo'], f['en_mora']['pct']), ('1100.00', '1100.00', 100.0))
-        self.assertEqual((f['al_dia']['creditos'], f['mas_30']['pct']), (0, 0.0))
+        # Del 2026-10-03 al 09 sin abono: 7 días menos el domingo = 6 → dejó de pagar (diario: 3 o más).
+        self.assertEqual((self.grupo(f, 'dejo_de_pagar')['creditos'], self.grupo(f, 'dejo_de_pagar')['saldo']), (1, '1100.00'))
+        self.assertEqual((f['cartera']['saldo'], self.grupo(f, 'dejo_de_pagar')['pct']), ('1100.00', 100.0))
+        self.assertEqual((self.grupo(f, 'al_dia')['creditos'], f['mas_30_sin_abonar']['pct']), (0, 0.0))
 
     def test_abono_reciente_deja_al_dia_y_la_foto_usa_el_saldo_de_ese_dia(self):
         Recaudo.objects.create(tienda=self.ruta, venta=self.venta, fecha_recaudo=date(2026, 10, 8), valor_recaudo=50)
         Venta.objects.filter(pk=self.venta.pk).update(saldo_actual=1050)
         hoy = self.consultar('2026-10-09', semanas=2).data['fotos']
-        self.assertEqual((hoy[0]['en_mora']['creditos'], hoy[0]['cartera']['saldo']), (0, '1050.00'))
+        self.assertEqual((hoy[0]['grupos']['al_dia']['creditos'], hoy[0]['cartera']['saldo']), (1, '1050.00'))
         # La foto de una semana antes reconstruye el saldo de ese día: 1050 + 50 cobrados después.
         self.assertEqual((hoy[1]['fecha'], hoy[1]['cartera']['saldo']), ('2026-10-02', '1100.00'))
 
-    def test_credito_viejo_sin_abonar_va_a_mas_de_60_y_vencidos(self):
+    def test_atrasado_que_sigue_abonando(self):
+        # Cuota 60; abona 30 en cada jornada del 1 al 9 (sin domingo) → debe varias cuotas pero abona.
+        Recaudo.objects.filter(venta=self.venta).delete()
+        dias = [date(2026, 10, d) for d in range(1, 10) if date(2026, 10, d).weekday() != 6]
+        for d in dias:
+            Recaudo.objects.create(tienda=self.ruta, venta=self.venta, fecha_recaudo=d, valor_recaudo=30)
+        Venta.objects.filter(pk=self.venta.pk).update(saldo_actual=1200 - 30 * len(dias))
+        f = self.foto()
+        self.assertEqual(self.grupo(f, 'atrasado')['creditos'], 1)
+        self.assertEqual(self.grupo(f, 'dejo_de_pagar')['creditos'], 0)
+
+    def test_credito_viejo_es_fecha_final_pasada_y_mas_de_30_dias(self):
         viejo = Venta.objects.create(tienda=self.ruta, cliente=self.cliente, fecha_venta=date(2026, 6, 1),
                                      valor_venta=500, interes=20, cuotas=20, saldo_actual=600,
                                      fecha_vencimiento=date(2026, 6, 25))
         f = self.foto()
-        self.assertEqual(self.tramo(f, 'mas_60')['creditos'], 1)
-        self.assertEqual((f['mas_30']['saldo'], f['vencidos']['creditos'], f['vencidos']['saldo']), ('600.00', 1, '600.00'))
-        self.assertEqual(f['cartera']['saldo'], '1700.00')
-        self.assertEqual(f['mas_30']['pct'], round(600 / 1700 * 100, 1))
+        self.assertEqual((self.grupo(f, 'vencido')['creditos'], self.grupo(f, 'vencido')['saldo']), (1, '600.00'))
+        self.assertEqual((self.grupo(f, 'dejo_de_pagar')['creditos'], f['cartera']['saldo']), (1, '1700.00'))
+        self.assertEqual((f['mas_30_sin_abonar']['saldo'], f['mas_30_sin_abonar']['pct']), ('600.00', round(600 / 1700 * 100, 1)))
+        suma = sum(float(g['saldo']) for g in f['grupos'].values())
+        self.assertEqual(suma, 1700.0)
         self.assertTrue(viejo.pk)
 
     def test_semanas_y_orden(self):
@@ -69,7 +81,8 @@ class ReporteMoraTests(TestCase):
         self.assertEqual(len(res.data['fotos']), 12)
         self.assertEqual([f['fecha'] for f in res.data['fotos'][:3]], ['2026-10-09', '2026-10-02', '2026-09-25'])
         antes = res.data['fotos'][2]
-        self.assertEqual((antes['cartera']['creditos'], antes['en_mora']['pct']), (0, None))  # el crédito aún no existía
+        self.assertEqual((antes['cartera']['creditos'], antes['grupos']['dejo_de_pagar']['pct']), (0, None))  # aún no existía
+        self.assertEqual(res.data['version'], 2)
 
     def test_valida_parametros(self):
         for fecha, semanas in (('2026-10-11', None), ('ayer', None), ('2026-10-09', 1), ('2026-10-09', 27),

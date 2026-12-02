@@ -10,8 +10,9 @@ con el capital de cada cosecha:
   sigue vivo en un crédito nuevo, de la cosecha del mes en que se renovó.
 - perdido: capital no recuperado de los créditos declarados en pérdida.
 - otros cerrados: capital no recuperado de créditos marcados pagados sin renovación (descuentos).
-- pendiente: capital por recuperar de los créditos activos, separado en al día, en mora (mismos
-  tramos y días sin domingos que el informe diario y Evolución de la mora) y vencidos.
+- pendiente: capital por recuperar de los créditos activos, separado con la clasificación única de
+  la app (``Tiendas/clasificacion_cartera.py``, igual que el dashboard, Cartera y Evolución de la
+  mora): al día, van atrasados, dejaron de pagar y fecha final pasada.
 
 Resultado = interés cobrado − capital perdido − otros cerrados. Cada cosecha se reporta
 separada en nuevos (dinero que salió de caja) y renovaciones (saldo refinanciado, que incluye
@@ -25,7 +26,8 @@ from rest_framework import status
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 
-from Tiendas.agente_informe import ESTADOS_ACTIVOS, _sin_abonar, _vencidos
+from Tiendas.agente_informe import ESTADOS_ACTIVOS
+from Tiendas.clasificacion_cartera import clasificar_cartera
 from Tiendas.fecha_operativa import fecha_operativa, nombre_zona_horaria
 from Tiendas.models import Tienda
 from Tiendas.permissions import requiere_administrador_tienda
@@ -36,7 +38,7 @@ MESES_MIN, MESES_MAX = 3, 24
 CERO = Decimal('0')
 GRUPOS = ('nuevos', 'renovaciones', 'total')
 CAPITAL = ('capital', 'capital_recuperado', 'capital_renovado', 'capital_perdido', 'capital_otros_cerrados',
-           'capital_al_dia', 'capital_en_mora', 'capital_vencido')
+           'capital_al_dia', 'capital_atrasado', 'capital_dejo_de_pagar', 'capital_vencido')
 DINERO = CAPITAL + ('interes_pactado', 'cobrado', 'interes_cobrado', 'saldo_activo')
 CONTEOS = ('creditos', 'pagados', 'renovados', 'perdidos', 'activos')
 
@@ -63,7 +65,7 @@ def _vacio():
     return {**{c: CERO for c in DINERO}, **{c: 0 for c in CONTEOS}}
 
 
-def _sumar_credito(grupo, venta, en_mora, vencidos):
+def _sumar_credito(grupo, venta, clasificacion):
     capital = Decimal(venta.valor_venta or 0)
     interes = capital * Decimal(venta.interes or 0) / Decimal(100)
     cobrado = Decimal(venta._cobrado or 0)
@@ -85,9 +87,7 @@ def _sumar_credito(grupo, venta, en_mora, vencidos):
     elif venta.estado_venta in ESTADOS_ACTIVOS and Decimal(venta.saldo_actual or 0) > 0:
         grupo['activos'] += 1
         grupo['saldo_activo'] += Decimal(venta.saldo_actual)
-        clave = ('capital_vencido' if venta.id in vencidos
-                 else 'capital_en_mora' if venta.id in en_mora else 'capital_al_dia')
-        grupo[clave] += pendiente
+        grupo[f"capital_{clasificacion.get(venta.id, 'al_dia')}"] += pendiente
     else:
         grupo['pagados'] += 1
         grupo['capital_otros_cerrados'] += pendiente
@@ -95,7 +95,8 @@ def _sumar_credito(grupo, venta, en_mora, vencidos):
 
 def _cerrar(grupo):
     capital = grupo['capital']
-    riesgo = grupo['capital_en_mora'] + grupo['capital_vencido']
+    # Con atraso = todo lo pendiente que no va al día (atrasados + dejaron de pagar + fecha final pasada).
+    riesgo = grupo['capital_atrasado'] + grupo['capital_dejo_de_pagar'] + grupo['capital_vencido']
     pendiente = riesgo + grupo['capital_al_dia']
     resultado = grupo['interes_cobrado'] - grupo['capital_perdido'] - grupo['capital_otros_cerrados']
     salida = {c: grupo[c] for c in CONTEOS}
@@ -108,7 +109,7 @@ def _cerrar(grupo):
             'renovado': _pct(grupo['capital_renovado'], capital),
             'perdido': _pct(grupo['capital_perdido'] + grupo['capital_otros_cerrados'], capital),
             'pendiente': _pct(pendiente, capital),
-            'en_riesgo': _pct(riesgo, capital),
+            'con_atraso': _pct(riesgo, capital),
             'interes_cobrado': _pct(grupo['interes_cobrado'], grupo['interes_pactado']),
             'resultado': _pct(resultado, capital),
         },
@@ -126,15 +127,14 @@ def calcular_cosechas(tienda, hoy, meses):
               .only('id', 'fecha_venta', 'valor_venta', 'interes', 'estado_venta', 'saldo_actual',
                     'tipo_origen', 'origen_renovacion_id'))
     ventas = list(ventas)
-    en_mora, vencidos = set(), set()
+    clasificacion = {}
     if any(v.estado_venta in ESTADOS_ACTIVOS for v in ventas):
-        en_mora = {f['venta_id'] for f in _sin_abonar(tienda, hoy)}
-        vencidos = {f['venta_id'] for f in _vencidos(tienda, hoy)}
+        clasificacion = {f['venta_id']: f['grupo'] for f in clasificar_cartera(tienda, hoy)}
     acumulado = {_mes(hoy, k): {g: _vacio() for g in GRUPOS} for k in range(meses)}
     for v in ventas:
         grupos = acumulado[v.fecha_venta.replace(day=1)]
         for g in ('renovaciones' if _es_renovacion(v) else 'nuevos', 'total'):
-            _sumar_credito(grupos[g], v, en_mora, vencidos)
+            _sumar_credito(grupos[g], v, clasificacion)
     return [{'mes': mes.strftime('%Y-%m'), 'en_curso': k == 0,
              **{g: _cerrar(grupos[g]) for g in GRUPOS}}
             for k, (mes, grupos) in enumerate(acumulado.items())]
@@ -153,7 +153,7 @@ def reporte_cosechas(request, tienda_id=None):
         return Response({'message': 'No se encontró la ruta.'}, status=status.HTTP_404_NOT_FOUND)
     hoy = fecha_operativa(tienda)
     return Response({
-        'version': 1,
+        'version': 2,
         'contexto': {'tiendaId': tienda.id, 'hoy': hoy.isoformat(), 'meses': meses,
                      'zonaHoraria': nombre_zona_horaria(tienda)},
         'cosechas': calcular_cosechas(tienda, hoy, meses),
