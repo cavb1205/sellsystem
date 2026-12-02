@@ -203,6 +203,16 @@ class AlertasTests(TestCase):
             self.assertEqual(response.data['resumen']['total'],1)
             self.assertEqual(response.data['alertas'][0]['id'],alerta.pk)
 
+    def test_resumen_cuenta_por_tipo_solo_lo_sin_revisar_y_filtra_por_ruta(self):
+        self.alerta(tipo='VENTA_CON_ALERTAS', clave_dedupe='por-tipo:1')
+        self.alerta(tipo='RIESGO_CARTERA', clave_dedupe='por-tipo:2')
+        self.alerta(tipo='RIESGO_CARTERA', clave_dedupe='por-tipo:3', estado='revisada')
+        resumen = self.pendientes(tienda=str(self.ruta.id), solo_resumen='1').data['resumen']
+        por_tipo = resumen['por_tipo']
+        self.assertEqual(por_tipo.get('VENTA_CON_ALERTAS'), 1)
+        self.assertEqual(por_tipo.get('RIESGO_CARTERA'), 1)
+        self.assertEqual(sum(por_tipo.values()), resumen['total'] - resumen['revisadas'])
+
     @override_settings(TELEGRAM_ADMIN_CHAT_ID='chat-ficticio')
     def test_telegram_guarda_revision_y_respeta_alcance(self):
         from Tiendas.telegram_bot import procesar_callback_alerta
