@@ -48,6 +48,24 @@ class AlertasTests(TestCase):
         self.assertEqual(Recaudo.objects.count(), 1)
         self.assertFalse(MovimientoCaja.objects.exists())
 
+    def test_aviso_de_otorgamiento_se_cierra_al_pagar_pero_no_en_perdida(self):
+        from Tiendas.alertas_operativas import revisar_riesgo_cartera
+        aviso = self.alerta(tipo='VENTA_CON_ALERTAS', severidad='alta', clave_dedupe='venta:otorgada',
+                            datos={'revisiones': [{'nota': 'Revisado antes'}]})
+        self.venta.estado_venta = 'Perdida'; self.venta.save()
+        revisar_riesgo_venta(self.venta, notificar=False)
+        aviso.refresh_from_db(); self.assertEqual(aviso.estado, 'nueva')
+        self.venta.estado_venta = 'Pagado'; self.venta.saldo_actual = 0; self.venta.save()
+        revisar_riesgo_venta(self.venta, notificar=False)
+        aviso.refresh_from_db()
+        self.assertEqual((aviso.estado, aviso.datos['resolucion']['motivo']), ('resuelta', 'Crédito pagado'))
+        self.assertEqual(aviso.datos['revisiones'][0]['nota'], 'Revisado antes')
+        # Los acumulados (p. ej. créditos cerrados por renovación) se cierran en la revisión periódica.
+        otro = self.alerta(tipo='VENTA_CON_ALERTAS', clave_dedupe='venta:otorgada:2', estado='revisada')
+        revisar_riesgo_cartera(rutas=Tienda.objects.filter(pk=self.ruta.pk), notificar=False)
+        otro.refresh_from_db(); self.assertEqual(otro.estado, 'resuelta')
+        self.assertEqual(self.pendientes(tienda=str(self.ruta.id)).data['resumen']['por_tipo'].get('VENTA_CON_ALERTAS'), None)
+
     def test_cerrado_sin_alerta_no_crea_ninguna_para_todas_las_frecuencias(self):
         for plazo in ('Diario', 'Semanal', 'Mensual'):
             for estado in ('Pagado', 'Perdida'):
@@ -202,6 +220,16 @@ class AlertasTests(TestCase):
             response=self.api.get('/tiendas/alertas/',{'estado':'resuelta','q':q})
             self.assertEqual(response.data['resumen']['total'],1)
             self.assertEqual(response.data['alertas'][0]['id'],alerta.pk)
+
+    def test_resumen_cuenta_por_tipo_solo_lo_sin_revisar_y_filtra_por_ruta(self):
+        self.alerta(tipo='VENTA_CON_ALERTAS', clave_dedupe='por-tipo:1')
+        self.alerta(tipo='RIESGO_CARTERA', clave_dedupe='por-tipo:2')
+        self.alerta(tipo='RIESGO_CARTERA', clave_dedupe='por-tipo:3', estado='revisada')
+        resumen = self.pendientes(tienda=str(self.ruta.id), solo_resumen='1').data['resumen']
+        por_tipo = resumen['por_tipo']
+        self.assertEqual(por_tipo.get('VENTA_CON_ALERTAS'), 1)
+        self.assertEqual(por_tipo.get('RIESGO_CARTERA'), 1)
+        self.assertEqual(sum(por_tipo.values()), resumen['total'] - resumen['revisadas'])
 
     @override_settings(TELEGRAM_ADMIN_CHAT_ID='chat-ficticio')
     def test_telegram_guarda_revision_y_respeta_alcance(self):

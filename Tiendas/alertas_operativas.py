@@ -475,6 +475,30 @@ def _resolver_alerta_cartera(alerta, motivo, perfil=None, consolidada_en=None):
     alerta.save(update_fields=['estado', 'datos', 'actualizada'])
 
 
+def resolver_avisos_de_ventas_pagadas(rutas=None, venta=None):
+    """Cierra los avisos de otorgamiento (VENTA_CON_ALERTAS) de créditos ya pagados.
+
+    El aviso pide revisar por qué se dio un crédito con señales (exceso de cupo, otro crédito
+    activo...). Cuando el crédito se paga (también al cerrarse por renovación) ya no hay nada que
+    revisar; un crédito en pérdida sí se mantiene abierto. Conserva las revisiones anteriores.
+    """
+    abiertas = AlertaOperativa.objects.filter(tipo='VENTA_CON_ALERTAS', estado__in=ESTADOS_ALERTA_ABIERTA,
+                                              venta_id_ref__isnull=False)
+    if venta is not None:
+        if venta.estado_venta != 'Pagado':
+            return 0
+        abiertas = abiertas.filter(venta_id_ref=venta.id)
+    else:
+        ruta_ids = list(rutas.values_list('id', flat=True))
+        abiertas = abiertas.filter(tienda_id_ref__in=ruta_ids, venta_id_ref__in=Venta.objects.filter(
+            tienda_id__in=ruta_ids, estado_venta='Pagado').values('id'))
+    resueltas = 0
+    for alerta in abiertas:
+        _resolver_alerta_cartera(alerta, 'Crédito pagado')
+        resueltas += 1
+    return resueltas
+
+
 def revisar_riesgo_venta(venta, notificar=True):
     """Sincroniza una única alerta activa de cartera para una venta.
 
@@ -486,6 +510,7 @@ def revisar_riesgo_venta(venta, notificar=True):
     if not venta_en_alcance_alertas(venta):
         return {'creada': False, 'resueltas': 0, 'nivel': None, 'omitida': True}
 
+    resolver_avisos_de_ventas_pagadas(venta=venta)
     perfil = _perfil_riesgo(venta)
     abiertas = list(
         AlertaOperativa.objects.filter(
@@ -594,6 +619,7 @@ def revisar_riesgo_venta(venta, notificar=True):
 def revisar_riesgo_cartera(rutas=None, notificar=True):
     """Reconciliación diaria: actualiza o resuelve alertas sin duplicarlas."""
     rutas = rutas if rutas is not None else _rutas_activas_del_monitoreo()
+    resolver_avisos_de_ventas_pagadas(rutas=rutas)
     ruta_ids = rutas.values_list('id', flat=True)
     ventas_con_alerta = AlertaOperativa.objects.filter(
         tienda_id_ref__in=ruta_ids,

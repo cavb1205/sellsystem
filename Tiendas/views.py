@@ -7,6 +7,7 @@ from rest_framework import status
 import datetime
 import logging
 import re
+from collections import Counter
 from itertools import chain
 
 from django.conf import settings
@@ -833,7 +834,9 @@ def listar_pendientes_alertas(request):
     resumen = {'total': len(casos),
         'criticas': sum(c['severidad'] == 'critica' for c in casos),
         'revisadas': sum(c['estado'] == 'revisada' for c in casos),
-        'cierres': sum(c['origen'] == 'cierres' for c in casos)}
+        'cierres': sum(c['origen'] == 'cierres' for c in casos),
+        # Sin revisar por tipo: el dashboard muestra solo los que no repite la lista "Atención".
+        'por_tipo': dict(Counter(c['tipo'] for c in casos if c['estado'] != 'revisada'))}
     termino = normalizar(request.query_params.get('q', '').strip())
     severidad = request.query_params.get('severidad', '')
     tipo = request.query_params.get('tipo', '')

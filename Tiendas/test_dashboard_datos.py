@@ -3,7 +3,7 @@
 Fixture: ruta 901; crédito diario del 2026-10-01 (1000 al 20 %, saldo 1100) con abono de 100 el
 2026-10-02. Hoy en la ruta es el sábado 2026-10-10.
 """
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 
 from django.contrib.auth.models import User
@@ -109,3 +109,67 @@ class DashboardDatosTests(TestCase):
         self.tm.save(update_fields=['vencida_manualmente'])
         self.api.force_authenticate(self.admin)
         self.assertEqual(self.api.get(url).status_code, 403)
+
+
+@override_settings(ROOT_URLCONF=__name__)
+class GruposAtencionTests(TestCase):
+    """Un crédito por grupo. Fixture: el diario del 2026-10-01 sin abonos desde el 10-02 (dejó de pagar)."""
+
+    def setUp(self):
+        fixtures.SuscripcionesTests.setUp(self)
+        self.api = APIClient()
+        self.api.force_authenticate(self.admin)
+        c = DashboardDatosTests.credito
+        # Vencido: terminó el 2026-09-01, sin abonos.
+        self.vencido = c(self, date(2026, 8, 1), 500, 600, fecha_vencimiento=date(2026, 9, 1))
+        # Atrasado: cuota 60; abona 30 en cada una de 10 jornadas hasta ayer → debe 5 cuotas, sigue abonando.
+        self.atrasado = c(self, date(2026, 9, 27), 1000, 900, fecha_vencimiento=date(2026, 10, 30))
+        # Al día y por terminar: 18 cuotas de 60 en 18 jornadas → le quedan 2.
+        self.por_terminar = c(self, date(2026, 9, 21), 1000, 120, fecha_vencimiento=date(2026, 10, 20))
+        dias = [d for d in (date(2026, 9, 22) + timedelta(days=k) for k in range(19)) if d.weekday() != 6]
+        for d in dias[:18]:
+            DashboardDatosTests.abonar(self, self.por_terminar, d, 60)
+        for d in [d for d in dias if d <= date(2026, 10, 9)][-10:]:
+            DashboardDatosTests.abonar(self, self.atrasado, d, 30)
+
+    def grupos(self):
+        res = self.api.get(f'/tiendas/dashboard/alertas/t/{self.ruta.pk}/')
+        self.assertEqual(res.status_code, 200, res.data)
+        return res.data['grupos']
+
+    def test_cada_credito_en_un_solo_grupo_y_con_su_lista(self):
+        g = self.grupos()
+        ids = lambda k: [x['venta_id'] for x in g[k]['items']]
+        self.assertEqual(ids('vencidos'), [self.vencido.pk])
+        self.assertEqual(ids('dejaron_de_pagar'), [self.venta.pk])
+        self.assertEqual(ids('atrasados'), [self.atrasado.pk])
+        self.assertEqual(ids('por_terminar'), [self.por_terminar.pk])
+        for k in ('vencidos', 'dejaron_de_pagar', 'atrasados', 'por_terminar'):
+            self.assertEqual(g[k]['creditos'], len(g[k]['items']), k)
+        self.assertEqual((g['creditos_activos'], g['con_seguimiento']), (4, 3))
+        self.assertEqual(g['por_terminar']['items'][0]['cuotas_restantes'], 2)
+        self.assertGreater(g['atrasados']['items'][0]['cuotas_atrasadas'], 0)
+        self.assertEqual(g['vencidos']['items'][0]['sin_abonar'], True)
+        self.assertEqual(g['vencidos']['sin_abonar'], 1)
+        self.assertEqual((g['ultimo_registro'], g['dias_sin_registros']), ('2026-10-10', 0))
+
+    def test_dias_sin_registros_de_cobro_en_la_ruta(self):
+        Recaudo.objects.filter(fecha_recaudo__gt=date(2026, 10, 6)).delete()
+        g = self.grupos()
+        # Último registro el martes 6: miércoles 7, jueves 8 y viernes 9 cerrados sin registros (hoy sábado sigue abierto).
+        self.assertEqual((g['ultimo_registro'], g['dias_sin_registros']), ('2026-10-06', 3))
+
+    def test_coincide_con_los_creditos_en_mora_de_la_cartera(self):
+        g = self.grupos()
+        activas = self.api.get(f'/ventas/activas/t/{self.ruta.pk}/').data
+        en_mora = {v['id'] for v in activas if v['riesgo_cartera']['en_mora']}
+        en_grupos = {x['venta_id'] for k in ('vencidos', 'dejaron_de_pagar', 'atrasados') for x in g[k]['items']}
+        self.assertEqual(en_grupos, en_mora)
+
+    def test_un_atrasado_cerca_del_final_no_es_por_terminar(self):
+        # Dos visitas sin pago más: ahora debe cuotas aunque le queden 2 → va con los atrasados.
+        for d in (date(2026, 9, 27), date(2026, 10, 4), date(2026, 10, 9)):
+            DashboardDatosTests.abonar(self, self.por_terminar, d, 0)
+        g = self.grupos()
+        self.assertNotIn(self.por_terminar.pk, [x['venta_id'] for x in g['por_terminar']['items']])
+        self.assertIn(self.por_terminar.pk, [x['venta_id'] for x in g['atrasados']['items']])
