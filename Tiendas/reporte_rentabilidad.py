@@ -25,6 +25,7 @@ from rest_framework.response import Response
 
 from Tiendas.agente_api import DIA_SIN_COBRO
 from Tiendas.agente_rentabilidad import SEMANAS_SERIE, _capital_expuesto, rentabilidad_ruta
+from Tiendas.caja_por_fecha import CajaPorFecha, efecto
 from Tiendas.fecha_operativa import fecha_operativa, nombre_zona_horaria, zona_horaria_tienda
 from Tiendas.models import MovimientoCaja, Tienda
 from Tiendas.permissions import requiere_administrador_tienda
@@ -56,58 +57,51 @@ def _inicio_dia(tienda, fecha):
 
 
 def cuadre_caja(tienda, hasta):
-    """Cuadre de caja y caja ociosa de los 28 días que terminan en ``hasta``, según la bitácora."""
+    """Cuadre de caja y caja ociosa de los 28 días que terminan en ``hasta``.
+
+    Cada cobro, préstamo, gasto, retiro y aporte cuenta en su FECHA, aunque se haya registrado
+    días después (``caja_por_fecha``): la caja al cierre de un día es la caja actual menos lo que
+    tiene fecha posterior. ``cuadra`` indica que la caja de la ruta coincide con su bitácora.
+    """
     desde = hasta - datetime.timedelta(days=DIAS_CUADRE - 1)
-    zona = zona_horaria_tienda(tienda)
-    inicio, fin = _inicio_dia(tienda, desde), _inicio_dia(tienda, hasta + datetime.timedelta(days=1))
-    base = MovimientoCaja.objects.filter(tienda=tienda)
-    primero = base.filter(creado_en__lt=fin).order_by('creado_en', 'id').values_list('creado_en', flat=True).first()
-    salida = {'desde': desde.isoformat(), 'hasta': hasta.isoformat(), 'sin_historial': primero is None}
-    if primero is None:
-        return salida
-    historial_desde = primero.astimezone(zona).date()
-    inicial = base.filter(creado_en__lt=inicio).order_by('-creado_en', '-id') \
-        .values_list('saldo_posterior', flat=True).first()
-    movimientos = list(base.filter(creado_en__gte=inicio, creado_en__lt=fin).order_by('creado_en', 'id')
-                       .values_list('creado_en', 'tipo', 'accion', 'delta', 'saldo_anterior', 'saldo_posterior'))
-    if inicial is None:  # la bitácora empezó dentro del período
-        inicial = movimientos[0][4] if movimientos else CERO
-    lineas = {c: CERO for c in (*ENTRADAS.values(), *SALIDAS.values(), 'ajustes')}
-    correcciones, n_correcciones, cierre_por_dia = CERO, 0, {}
-    for creado, tipo, accion, delta, _antes, despues in movimientos:
-        if tipo in ENTRADAS:
-            lineas[ENTRADAS[tipo]] += delta
-        elif tipo in SALIDAS:
-            lineas[SALIDAS[tipo]] -= delta
-        else:
-            lineas['ajustes'] += delta
-        if accion != 'CREACION':
-            correcciones += delta
-            n_correcciones += 1
-        cierre_por_dia[creado.astimezone(zona).date()] = despues
-    final = movimientos[-1][5] if movimientos else inicial
-    variacion = sum((m[3] for m in movimientos), CERO)
-    # Caja al cierre de cada día desde que hay bitácora; días de cobro sin domingos.
-    cierres, saldo, dia = [], inicial, max(desde, historial_desde)
-    primer_dia = dia
+    salida = {'desde': desde.isoformat(), 'hasta': hasta.isoformat()}
+    caja = CajaPorFecha(tienda, desde - datetime.timedelta(days=1))
+    if caja.sin_historial or caja.historial_desde > hasta:
+        return {**salida, 'sin_historial': True}
+    historial_desde = caja.historial_desde
+    primer_dia = max(desde, historial_desde)
+    inicial = caja.al_cierre(primer_dia - datetime.timedelta(days=1))
+    final = caja.al_cierre(hasta)
+    lineas = caja.lineas(primer_dia, hasta)
+    # Correcciones y reversas hechas en el período (ya incluidas en los importes vigentes).
+    correcciones = MovimientoCaja.objects.filter(
+        tienda=tienda, creado_en__gte=_inicio_dia(tienda, primer_dia),
+        creado_en__lt=_inicio_dia(tienda, hasta + datetime.timedelta(days=1))).exclude(accion='CREACION') \
+        .exclude(accion='AJUSTE').values_list('delta', flat=True)
+    correcciones = list(correcciones)
+    # Caja al cierre de cada día; días de cobro sin domingos.
+    cierres, saldo, dia = [], inicial, primer_dia
     while dia <= hasta:
-        saldo = cierre_por_dia.get(dia, saldo)
+        saldo += efecto(caja.por_dia.get(dia, {}))
         cierres.append(saldo)
         dia += datetime.timedelta(days=1)
     dias_cobro = sum(1 for k in range((hasta - primer_dia).days + 1)
                      if (primer_dia + datetime.timedelta(days=k)).weekday() != DIA_SIN_COBRO)
-    cobro_diario = lineas['cobrado'] / dias_cobro if dias_cobro and lineas['cobrado'] > 0 else None
+    cobrado = lineas.get('cobrado', CERO)
+    cobro_diario = cobrado / dias_cobro if dias_cobro and cobrado > 0 else None
     promedio = sum(cierres, CERO) / len(cierres) if cierres else None
-    dias_en_caja = lambda caja: (float((Decimal(caja) / cobro_diario).quantize(Decimal('0.1')))
-                                 if cobro_diario and caja is not None else None)
+    dias_en_caja = lambda valor: (float((Decimal(valor) / cobro_diario).quantize(Decimal('0.1')))
+                                  if cobro_diario and valor is not None else None)
+    caja_ruta = Decimal(str(tienda.caja_inicial or 0))
     salida.update({
+        'sin_historial': False,
         'historial_desde': historial_desde.isoformat(), 'parcial': historial_desde > desde,
         'inicial': _n(inicial), 'final': _n(final),
-        'entradas': {c: _n(lineas[c]) for c in ENTRADAS.values()},
-        'salidas': {c: _n(lineas[c]) for c in SALIDAS.values()},
-        'ajustes': _n(lineas['ajustes']), 'variacion': _n(variacion),
-        'correcciones': {'movimientos': n_correcciones, 'neto': _n(correcciones)},
-        'diferencia': _n(final - inicial - variacion), 'cuadra': final - inicial - variacion == 0,
+        'entradas': {c: _n(lineas.get(c, CERO)) for c in ENTRADAS.values()},
+        'salidas': {c: _n(lineas.get(c, CERO)) for c in SALIDAS.values()},
+        'ajustes': _n(lineas.get('ajustes', CERO)), 'variacion': _n(final - inicial),
+        'correcciones': {'movimientos': len(correcciones), 'neto': _n(sum(correcciones, CERO))},
+        'diferencia': _n(caja_ruta - caja.actual), 'cuadra': caja_ruta == caja.actual,
         'ociosa': {'dias_de_cobro': dias_cobro, 'cobro_diario_promedio': _n(cobro_diario),
                    'caja_promedio_al_cierre': _n(promedio),
                    'dias_de_cobro_en_caja_al_final': dias_en_caja(final),

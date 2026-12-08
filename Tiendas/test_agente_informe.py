@@ -674,19 +674,40 @@ class InformeTests(TestCase):
         self.assertEqual(r['ultimas_4_semanas']['interes_cobrado'], 800)
 
     def test_caja_negativa_solo_cuando_pasa_a_negativa_o_empeora(self):
-        def caja(cuando, saldo):
-            m = MovimientoCaja.objects.create(tienda=self.ruta, tienda_nombre='Ruta A', tipo='AJUSTE', accion='AJUSTE',
-                                              delta=0, saldo_anterior=0, saldo_posterior=saldo, usuario=self.admin)
-            MovimientoCaja.objects.filter(pk=m.pk).update(creado_en=cuando)
-        caja(datetime(2026, 10, 1, 12, tzinfo=CHILE), 500)
-        caja(datetime(2026, 10, 8, 12, tzinfo=CHILE), -200)
+        def ajustes(*pasos):  # (cuando, delta) con saldos encadenados, como la bitácora real
+            MovimientoCaja.objects.filter(tienda=self.ruta).delete()
+            saldo = 0
+            for cuando, delta in pasos:
+                m = MovimientoCaja.objects.create(tienda=self.ruta, tienda_nombre='Ruta A', tipo='AJUSTE', accion='AJUSTE',
+                                                  delta=delta, saldo_anterior=saldo, saldo_posterior=saldo + delta,
+                                                  usuario=self.admin)
+                MovimientoCaja.objects.filter(pk=m.pk).update(creado_en=cuando)
+                saldo += delta
+        # Hace una semana 500, ahora −200: pasa a negativa.
+        ajustes((datetime(2026, 10, 1, 12, tzinfo=CHILE), 500), (datetime(2026, 10, 8, 12, tzinfo=CHILE), -700))
         codigos = {h['codigo']: h for h in self.rentabilidad()['senales']}
         self.assertEqual(codigos['CAJA_NEGATIVA']['severidad'], 'alta')
-        caja(datetime(2026, 9, 30, 12, tzinfo=CHILE), -100)
-        MovimientoCaja.objects.filter(pk__in=MovimientoCaja.objects.filter(saldo_posterior=500).values('pk')).update(
-            creado_en=datetime(2026, 9, 29, 12, tzinfo=CHILE))
+        # Ya era −100 y ahora −200: empeora.
+        ajustes((datetime(2026, 9, 29, 12, tzinfo=CHILE), -100), (datetime(2026, 10, 8, 12, tzinfo=CHILE), -100))
         codigos = {h['codigo'] for h in self.rentabilidad()['senales']}
         self.assertIn('CAJA_NEGATIVA_EMPEORA', codigos)
+
+    def test_caja_cuenta_cobros_por_su_fecha_aunque_se_registren_despues(self):
+        from Tiendas.agente_rentabilidad import _caja_al
+        v = self.nueva_venta(valor=1000, fecha=DIA - timedelta(days=20))
+        r = self.nuevo_recaudo(v, DIA, valor=300)                     # cobro del 9, registrado el 10
+        MovimientoCaja.objects.filter(tienda=self.ruta).delete()
+        for cuando, delta, origen in ((datetime(2026, 10, 5, 12, tzinfo=CHILE), 1000, None),
+                                      (datetime(2026, 10, 10, 9, tzinfo=CHILE), 300, r.pk)):
+            saldo = MovimientoCaja.objects.filter(tienda=self.ruta).count() and 1000
+            m = MovimientoCaja.objects.create(tienda=self.ruta, tienda_nombre='Ruta A',
+                                              tipo='AJUSTE' if origen is None else 'RECAUDO', accion='AJUSTE' if origen is None else 'CREACION',
+                                              delta=delta, saldo_anterior=saldo, saldo_posterior=saldo + delta,
+                                              origen_tipo='' if origen is None else 'recaudos.recaudo', origen_id=origen)
+            MovimientoCaja.objects.filter(pk=m.pk).update(creado_en=cuando)
+        self.assertEqual(_caja_al(self.ruta, DIA), 1300)              # al cierre del 9 ya incluye el cobro
+        self.assertEqual(_caja_al(self.ruta, DIA - timedelta(days=1)), 1000)
+        self.assertIsNone(_caja_al(self.ruta, date(2026, 10, 3)))      # antes de la bitácora
 
     def test_retiros_mayores_a_la_utilidad(self):
         from Utilidades.models import Utilidad
