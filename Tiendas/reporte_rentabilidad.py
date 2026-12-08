@@ -1,7 +1,8 @@
 """Reporte de rentabilidad de una ruta para la app (Reportes → Rentabilidad).
 
-``GET /tiendas/reportes/rentabilidad/<fecha>/t/<tienda_id>/``: las 8 semanas que terminan en
-``fecha`` (incluida), con las 4 últimas frente a las 4 anteriores.
+``GET /tiendas/reportes/rentabilidad/<fecha>/t/<tienda_id>/?semanas=8``: las 4 últimas semanas
+que terminan en ``fecha`` (incluida) frente a las 4 anteriores, y una serie semanal de 8, 12 o 26
+semanas con el capital en la calle al cierre de cada una (para ver si la ruta crece o se achica).
 
 Reutiliza ``agente_rentabilidad.rentabilidad_ruta`` (el mismo cálculo del informe semanal de
 Jarvis): interés cobrado con la regla de la app (capital primero), gastos de operación,
@@ -23,7 +24,7 @@ from rest_framework.decorators import api_view
 from rest_framework.response import Response
 
 from Tiendas.agente_api import DIA_SIN_COBRO
-from Tiendas.agente_rentabilidad import SEMANAS_SERIE, rentabilidad_ruta
+from Tiendas.agente_rentabilidad import SEMANAS_SERIE, _capital_expuesto, rentabilidad_ruta
 from Tiendas.fecha_operativa import fecha_operativa, nombre_zona_horaria, zona_horaria_tienda
 from Tiendas.models import MovimientoCaja, Tienda
 from Tiendas.permissions import requiere_administrador_tienda
@@ -115,16 +116,38 @@ def cuadre_caja(tienda, hasta):
     return salida
 
 
-def construir_reporte(tienda, hasta, hoy):
+OPCIONES_SEMANAS = (8, 12, 26)
+
+
+def _serie(tienda, hasta, r, semanas):
+    """Semanas de la serie (la primera termina en ``hasta``) con el capital en la calle al cierre.
+
+    Más de 8 semanas se arman con ventanas consecutivas de 8 del mismo cálculo (rentabilidad_ruta).
+    """
+    filas = list(r['serie'])
+    k = 1
+    while len(filas) < semanas:
+        filas += rentabilidad_ruta(tienda, hasta - datetime.timedelta(weeks=SEMANAS_SERIE * k), None)['serie']
+        k += 1
+    salida = []
+    for s in filas[:semanas]:
+        fila = {campo: s.get(campo) for campo in CAMPOS_SERIE}
+        fecha = datetime.date.fromisoformat(s['hasta'])
+        fila['capital_en_cartera'] = _n(_capital_expuesto(tienda, fecha))
+        salida.append(fila)
+    return salida
+
+
+def construir_reporte(tienda, hasta, hoy, semanas=SEMANAS_SERIE):
     r = rentabilidad_ruta(tienda, hasta, None)
     return {
         'version': 1,
         'contexto': {'tiendaId': tienda.id, 'hasta': hasta.isoformat(), 'hoy': hoy.isoformat(),
-                     'desde': (hasta - datetime.timedelta(weeks=SEMANAS_SERIE) + datetime.timedelta(days=1)).isoformat(),
-                     'semanas': SEMANAS_SERIE, 'zonaHoraria': nombre_zona_horaria(tienda)},
+                     'desde': (hasta - datetime.timedelta(weeks=semanas) + datetime.timedelta(days=1)).isoformat(),
+                     'semanas': semanas, 'zonaHoraria': nombre_zona_horaria(tienda)},
         'ultimas_4_semanas': _periodo(r['ultimas_4_semanas']),
         'cuatro_semanas_anteriores': _periodo(r['cuatro_semanas_anteriores']),
-        'serie': [{campo: s.get(campo) for campo in CAMPOS_SERIE} for s in r['serie']],
+        'serie': _serie(tienda, hasta, r, semanas),
         'capital': dict(r['capital']),
         'rentabilidad': {'mensual_pct': r['rentabilidad']['mensual_pct'],
                          'neta_mensual_pct': r['rentabilidad']['neta_mensual_pct']},
@@ -151,4 +174,7 @@ def reporte_rentabilidad(request, fecha, tienda_id=None):
     hoy = fecha_operativa(tienda)
     if hasta > hoy:
         return Response({'message': 'La fecha no puede ser posterior a hoy.'}, status=status.HTTP_400_BAD_REQUEST)
-    return Response(construir_reporte(tienda, hasta, hoy))
+    texto = (request.query_params.get('semanas') or str(SEMANAS_SERIE)).strip()
+    if not texto.isdecimal() or not texto.isascii() or int(texto) not in OPCIONES_SEMANAS:
+        return Response({'message': 'semanas debe ser 8, 12 o 26.'}, status=status.HTTP_400_BAD_REQUEST)
+    return Response(construir_reporte(tienda, hasta, hoy, int(texto)))
