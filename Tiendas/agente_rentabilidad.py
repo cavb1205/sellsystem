@@ -37,7 +37,6 @@ from Recaudos.models import Recaudo
 from Tiendas.agente_api import _fecha_ruta, _filtrar_rutas, _n, endpoint_agente
 from Tiendas.agente_informe import _activos_al, _con_saldo_al, _hallazgo, _nombre, _registra_administrador, _ventana, PESO
 from Tiendas.agente_semana import _posibles_perdidas, _riesgo
-from Tiendas.models import MovimientoCaja
 from Tiendas.views import _desglosar_abono_capital_interes
 from Utilidades.models import Utilidad
 from Ventas.models import DeclaracionPerdidaVenta, Venta
@@ -127,11 +126,12 @@ def _interes_cobrado(tienda, desde, hasta):
 
 
 def _caja_al(tienda, fecha):
-    """Caja al cierre de ``fecha`` según la bitácora (None si aún no había movimientos)."""
-    _, fin = _ventana(tienda, fecha)
-    ultimo = MovimientoCaja.objects.filter(tienda=tienda, creado_en__lt=fin).order_by('-creado_en', '-id') \
-        .values_list('saldo_posterior', flat=True).first()
-    return ultimo
+    """Caja al cierre de ``fecha`` por la fecha de cada registro (None si aún no había bitácora).
+
+    Un cobro con fecha de ayer registrado hoy cuenta en la caja de ayer (ver ``caja_por_fecha``).
+    """
+    from Tiendas.caja_por_fecha import caja_al_cierre
+    return caja_al_cierre(tienda, fecha)
 
 
 def _semana_de(fecha, hasta):
