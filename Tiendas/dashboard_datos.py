@@ -133,4 +133,9 @@ def dashboard_alertas(request, tienda_id=None):
     tienda = Tienda.objects.filter(id=tienda_id).first()
     if not tienda:
         return Response({'message': 'No se encontró la ruta.'}, status=status.HTTP_404_NOT_FOUND)
-    return Response(alertas_cartera(tienda, fecha_operativa(tienda)))
+    from Tiendas.sin_registro import resumen_sin_registro, ultimo_dia_de_cobro
+    hoy = fecha_operativa(tienda)
+    datos = alertas_cartera(tienda, hoy)
+    # Créditos que el último día de cobro cerrado quedaron sin pago ni falla.
+    datos['sin_registro'] = resumen_sin_registro(tienda, ultimo_dia_de_cobro(hoy), hoy)
+    return Response(datos)
