@@ -603,6 +603,11 @@ class CierresAnterioresTests(TestCase):
         self.api.force_authenticate(self.worker)
         self.assertEqual(self.resumen()['codigo'], 'solo_hoy_trabajador')
         self.assertEqual(self.cerrar().status_code, 403)
+        # Hoy el crédito de prueba tiene cuota sin pago ni falla: primero hay que liquidarlo.
+        self.assertEqual(self.cerrar('2026-11-02').data['code'], 'pendientes_por_liquidar')
+        from Recaudos.models import Visita_Blanco
+        Recaudo.objects.create(tienda=self.ruta, venta=self.venta, fecha_recaudo=date(2026,11,2), valor_recaudo=0,
+                               visita_blanco=Visita_Blanco.objects.create(tipo_falla='Casa o Local Cerrado'))
         self.assertEqual(self.cerrar('2026-11-02').status_code, 200)
 
     def test_root_puede_hacer_el_cierre_anterior_y_otra_persona_no_accede_a_la_ruta(self):

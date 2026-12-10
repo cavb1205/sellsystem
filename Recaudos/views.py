@@ -23,7 +23,7 @@ from Recaudos.serializers import (
 from Tiendas.models import Tienda
 from Tiendas.alertas_operativas import revisar_riesgo_venta
 from Tiendas.views import comprobar_estado_membresia
-from Tiendas.permissions import requiere_acceso_tienda, usuario_puede_acceder_tienda, respuesta_sin_permiso
+from Tiendas.permissions import requiere_acceso_tienda, usuario_puede_acceder_tienda, usuario_es_administrador_tienda, respuesta_sin_permiso
 from Tiendas.caja import registrar_movimiento_caja
 from Clientes.telegram_eventos import registrar_evento
 from Ventas.models import Venta
@@ -33,6 +33,23 @@ from decimal import Decimal
 from django.utils import timezone
 from Ventas.calendario import calendario_venta, actualizar_estado
 from Tiendas.fecha_operativa import fecha_operativa
+
+
+def _fuera_del_dia_cobrador(user, tienda, *fechas):
+    """El cobrador solo registra, corrige o borra pagos y fallas del día de hoy de la ruta.
+
+    Devuelve la respuesta de rechazo, o None si se permite (administradores, o todas las
+    fechas son hoy)."""
+    if usuario_es_administrador_tienda(user, tienda.pk):
+        return None
+    hoy = fecha_operativa(tienda)
+    if all(f == hoy for f in fechas):
+        return None
+    return Response({
+        'error': (f'Como cobrador solo puedes registrar o corregir pagos y fallas del día de hoy '
+                  f'({hoy:%d/%m/%Y}). Si la pantalla quedó abierta desde ayer, actualízala.'),
+        'code': 'solo_hoy_cobrador', 'hoy': hoy.isoformat(),
+    }, status=status.HTTP_403_FORBIDDEN)
 
 
 def _validar_ruta_de_venta(venta, tienda):
@@ -294,6 +311,10 @@ def put_recaudo(request, pk, tienda_id=None):
         )
     recaudo_serializer = RecaudoUpdateSerializer(recaudo, data=request.data)
     if recaudo_serializer.is_valid():
+        fuera_del_dia = _fuera_del_dia_cobrador(
+            request.user, tienda, recaudo.fecha_recaudo, recaudo_serializer.validated_data['fecha_recaudo'])
+        if fuera_del_dia:
+            return fuera_del_dia
         nuevo_valor = recaudo_serializer.validated_data['valor_recaudo']
         if nuevo_valor < Decimal('0'):
             return Response(
@@ -406,6 +427,9 @@ def post_recaudo(request, tienda_id=None):
         recaudo_serializer = RecaudoSerializer(data = new_data)
         if recaudo_serializer.is_valid():
             valor_recaudo = recaudo_serializer.validated_data['valor_recaudo']
+            fuera_del_dia = _fuera_del_dia_cobrador(user, tienda, recaudo_serializer.validated_data['fecha_recaudo'])
+            if fuera_del_dia:
+                return fuera_del_dia
             if valor_recaudo <= Decimal('0'):
                 return Response(
                     {'error': 'El valor del abono debe ser mayor que cero.'},
@@ -499,6 +523,9 @@ def post_recaudo_no_pay(request, tienda_id=None):
                 fecha_visita = datetime.strptime(new_data.get('fecha_recaudo', ''), '%Y-%m-%d').date()
             except (ValueError, TypeError):
                 return Response({'error': 'Fecha inválida.'}, status=status.HTTP_400_BAD_REQUEST)
+            fuera_del_dia = _fuera_del_dia_cobrador(user, tienda, fecha_visita)
+            if fuera_del_dia:
+                return fuera_del_dia
             # La misma visita no se duplica, incluso si otro dispositivo
             # conserva abierto el formulario. El bloqueo de ruta serializa ambos.
             if venta.recaudo_set.filter(fecha_recaudo=fecha_visita,
@@ -544,6 +571,9 @@ def delete_recaudo(request, pk):
     if not usuario_puede_acceder_tienda(request.user, recaudo.tienda_id):
         return respuesta_sin_permiso()
     tienda = Tienda.objects.filter(id=recaudo.tienda_id).first()
+    fuera_del_dia = tienda and _fuera_del_dia_cobrador(request.user, tienda, recaudo.fecha_recaudo)
+    if fuera_del_dia:
+        return fuera_del_dia
     venta = Venta.objects.filter(id=recaudo.venta_id).first()
     if venta and venta.tienda_id != recaudo.tienda_id:
         return Response(
