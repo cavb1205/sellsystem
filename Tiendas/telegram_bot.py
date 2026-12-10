@@ -430,3 +430,45 @@ def notificar_resumen_diario(s, fecha=None):
         f'  • Últimos 7 días: <b>${s["ingreso_semana"]:,.0f}</b>'
     )
     return _enviar_alerta(texto)
+
+
+def recordar_comprobante(solicitud, horas, vence):
+    """Recuerda un comprobante que sigue sin confirmar.
+
+    Responde al mensaje original (el de la foto con los botones) para que el
+    admin llegue directo a Confirmar/Rechazar. Devuelve el message_id o ''.
+    """
+    if not _configurado():
+        return ''
+    vence = timezone.localtime(vence)
+    monto = (_dinero(solicitud.monto_acordado) if solicitud.monto_acordado is not None
+             else 'monto por verificar')
+    texto = (
+        f'⏰ <b>Comprobante sin confirmar</b> (hace {horas} h)\n\n'
+        f'🏪 Ruta: <b>{html.escape(solicitud.tienda.nombre)}</b> (#{solicitud.tienda_id})\n'
+        f'🔢 Código: <code>{solicitud.codigo}</code> · {monto}\n'
+        f'⌛ Si no se confirma antes del {vence:%d/%m %H:%M}, la ruta pierde el acceso temporal.\n'
+        '👆 Confirma o rechaza en el mensaje del comprobante.'
+    )
+    payload = {
+        'chat_id': settings.TELEGRAM_ADMIN_CHAT_ID,
+        'text': texto,
+        'parse_mode': 'HTML',
+        'disable_web_page_preview': True,
+    }
+    if solicitud.telegram_message_id:
+        payload['reply_parameters'] = {
+            'message_id': int(solicitud.telegram_message_id),
+            'allow_sending_without_reply': True,
+        }
+    else:
+        # Sin mensaje original (Telegram falló al recibirlo): se envían los botones aquí.
+        payload['reply_markup'] = _teclado(solicitud.codigo)
+    try:
+        data = requests.post(_api('sendMessage'), json=payload, timeout=TIMEOUT).json()
+        if data.get('ok'):
+            return str(data['result']['message_id'])
+        logger.error('Telegram rechazó el recordatorio de %s: %s', solicitud.codigo, data)
+    except Exception as exc:
+        logger.error('Error enviando recordatorio de %s: %s', solicitud.codigo, exc)
+    return ''

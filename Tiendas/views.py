@@ -21,7 +21,7 @@ from decimal import Decimal, ROUND_HALF_UP
 
 from Clientes.models import Cliente
 from Ventas.models import Venta
-from Tiendas.models import AlertaOperativa, Tienda, Cierre_Caja, MovimientoCaja, Tienda_Membresia, Membresia, Tienda_Administrador, SolicitudPago, CuentaDestino, PagoMembresia, _generar_codigo_solicitud
+from Tiendas.models import AlertaOperativa, CambioSuscripcion, Tienda, Cierre_Caja, MovimientoCaja, Tienda_Membresia, Membresia, Tienda_Administrador, SolicitudPago, CuentaDestino, PagoMembresia, _generar_codigo_solicitud
 from Tiendas.serializers import TiendaSerializer, CajaSerializer, MovimientoCajaSerializer, TiendaMembresiaSerializer, TiendaMembresiaListaSerializer, TiendaCreateSerializer, InteresRutaSerializer, TiendaAdminSerializer, SolicitudPagoSerializer, CuentaDestinoSerializer, MembresiaSerializer
 from Tiendas.alertas_operativas import rutas_del_usuario, usuario_alertas_configurado
 from Tiendas.fecha_operativa import fecha_operativa, validar_zona_horaria
@@ -1867,13 +1867,49 @@ def _marcar_solicitud_expirada(solicitud):
     return True
 
 
-def _solicitud_fuera_plazo(solicitud, tm=None):
+# Plazo para subir el comprobante desde que se generan los datos de pago.
+# Mucha gente transfiere al día siguiente o al otro: 24 h los dejaba sin
+# poder enviar el comprobante y terminaban pidiendo ayuda por WhatsApp.
+PLAZO_COMPROBANTE = datetime.timedelta(days=7)
+# Plazo de revisión desde que se sube el comprobante (coincide con los 3 días
+# de acceso temporal).
+PLAZO_REVISION = datetime.timedelta(days=3)
+
+
+def comprobantes_subidos_en(solicitudes):
+    """{pk: momento en que se recibió el comprobante} en una sola consulta.
+
+    Sale de la auditoría (`comprobante_recibido`). Sin registro (datos
+    antiguos) se usa la creación de la solicitud, que era la regla anterior.
+    """
+    solicitudes = list(solicitudes)
+    fechas = {}
+    if solicitudes:
+        cambios = (CambioSuscripcion.objects
+            .filter(accion='comprobante_recibido', solicitud_codigo__in=[s.codigo for s in solicitudes])
+            .values_list('tienda_id', 'solicitud_codigo', 'fecha'))
+        for tienda_id, codigo, fecha in cambios:
+            clave = (tienda_id, codigo)
+            if clave not in fechas or fecha > fechas[clave]:
+                fechas[clave] = fecha
+    return {s.pk: fechas.get((s.tienda_id, s.codigo), s.creada) for s in solicitudes}
+
+
+def comprobante_subido_en(solicitud):
+    return comprobantes_subidos_en([solicitud])[solicitud.pk]
+
+
+def _solicitud_fuera_plazo(solicitud, tm=None, subido=None):
     ahora = timezone.now()
     if solicitud.estado == 'pendiente':
         return ahora >= solicitud.expira
     if solicitud.estado != 'pendiente_confirmacion':
         return False
-    return ahora >= solicitud.creada + datetime.timedelta(days=3) or bool(
+    # Los 3 días se cuentan desde el comprobante, no desde que se generó el
+    # código: con 7 días para subirlo, contar desde la creación expiraría al
+    # instante un comprobante enviado el día 6.
+    subido = subido or comprobante_subido_en(solicitud)
+    return ahora >= subido + PLAZO_REVISION or bool(
         tm and tm.estado == 'Pre-activada' and tm.pre_activada_hasta
         and fecha_operativa(tm.tienda) > tm.pre_activada_hasta)
 
@@ -1891,9 +1927,11 @@ def _normalizar_solicitud_pago(solicitud):
 
 
 def _normalizar_pendientes_revision():
-    for solicitud in SolicitudPago.objects.filter(estado='pendiente_confirmacion').select_related('tienda__tienda_membresia'):
+    solicitudes = list(SolicitudPago.objects.filter(estado='pendiente_confirmacion').select_related('tienda__tienda_membresia'))
+    subidos = comprobantes_subidos_en(solicitudes)
+    for solicitud in solicitudes:
         tm = getattr(solicitud.tienda, 'tienda_membresia', None)
-        if _solicitud_fuera_plazo(solicitud, tm):
+        if _solicitud_fuera_plazo(solicitud, tm, subidos[solicitud.pk]):
             _marcar_solicitud_expirada(solicitud)
 
 
@@ -1965,7 +2003,7 @@ def solicitar_pago(request):
         membresia = Membresia.objects.select_for_update().get(pk=membresia.pk)
         solicitud = SolicitudPago.objects.create(tienda=tienda, membresia=membresia,
             monto_acordado=membresia.precio, codigo=_generar_codigo_solicitud('Mensual'),
-            expira=timezone.now() + datetime.timedelta(hours=24), solicitada_por=request.user,
+            expira=timezone.now() + PLAZO_COMPROBANTE, solicitada_por=request.user,
             cuenta_acordada=snapshot_cuenta(cuenta))
     return Response(_datos_solicitud_pago(solicitud), status=201)
 
