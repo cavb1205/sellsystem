@@ -14,7 +14,7 @@ from Clientes.serializers import ClienteSerializer
 from Clientes.models import Cliente
 from Tiendas.fecha_operativa import fecha_operativa
 from Ventas.riesgo import calcular_fecha_vencimiento
-from Ventas.calendario import calendario_venta, riesgo_calendario, calcular_calendario
+from Ventas.calendario import calendario_venta, riesgo_calendario, calcular_calendario, cronograma_venta
 
 
 def _renovacion_id(obj):
@@ -149,6 +149,7 @@ class VentaCorreccionAdministrativaSerializer(serializers.Serializer):
 
 class VentaDetailSerializer(ModelSerializer):
     calendario_pago = serializers.SerializerMethodField()
+    cronograma = serializers.SerializerMethodField()
     estado_venta = serializers.SerializerMethodField()
     cliente = ClienteSerializer()
     fue_renovada = serializers.SerializerMethodField()
@@ -164,8 +165,12 @@ class VentaDetailSerializer(ModelSerializer):
             'fecha_vencimiento','total_abonado','promedio_pago','dias_atrasados',
             'perdida','dias_sin_abono', 'importe_atrasado_estimado',
             'fue_renovada', 'renovacion_id', 'origen_renovacion_id', 'creado_por',
-            'calendario_version', 'calendario_pago',
+            'calendario_version', 'calendario_pago', 'cronograma',
             )
+
+    def get_cronograma(self, obj):
+        # Solo en el detalle de una venta (get_venta): en listados sería una consulta por fila.
+        return cronograma_venta(obj) if self.context.get('con_cronograma') else None
 
     def get_fue_renovada(self, obj):
         return _renovacion_id(obj) is not None

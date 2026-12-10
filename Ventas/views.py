@@ -256,7 +256,7 @@ def get_venta(request, pk):
     if venta:
         if not usuario_puede_acceder_tienda(request.user, venta.tienda_id):
             return respuesta_sin_permiso()
-        venta_serializer = VentaDetailSerializer(venta, many=False)
+        venta_serializer = VentaDetailSerializer(venta, many=False, context={'con_cronograma': True})
         return Response(venta_serializer.data, status=status.HTTP_200_OK)
     else:
         return Response({'message': 'No se encontro la venta'}, status=status.HTTP_400_BAD_REQUEST)
