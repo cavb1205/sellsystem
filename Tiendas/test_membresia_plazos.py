@@ -85,3 +85,47 @@ class PlazosMembresiaTests(TestCase):
             payload = post.call_args.kwargs['json']
             self.assertNotIn('reply_parameters', payload)
             self.assertEqual(payload['reply_markup']['inline_keyboard'][0][0]['callback_data'], 'confirmar:MM-REC2')
+
+
+@override_settings(ROOT_URLCONF='Tiendas.test_suscripciones')
+class UltimoResultadoTests(TestCase):
+    """La pantalla de membresía solo muestra resultados recientes."""
+    setUp = base.RenovacionMensualTests.setUp
+    actual = base.RenovacionMensualTests.actual
+
+    def crear(self, estado, hace_dias, **extra):
+        momento = timezone.now() - datetime.timedelta(days=hace_dias)
+        s = SolicitudPago.objects.create(tienda=self.ruta, membresia=self.mensual, monto_acordado=12000,
+            codigo=f'MM-{estado[:3].upper()}{hace_dias}', estado=estado, expira=momento, procesada=momento, **extra)
+        SolicitudPago.objects.filter(pk=s.pk).update(creada=momento - datetime.timedelta(hours=1))
+        return s
+
+    def test_confirmacion_antigua_no_se_muestra(self):
+        self.crear('confirmada', 40)
+        self.assertIsNone(self.actual().data['solicitud'])
+
+    def test_confirmacion_reciente_se_muestra_con_fecha(self):
+        s = self.crear('confirmada', 1)
+        r = self.actual().data['solicitud']
+        self.assertEqual(r['estado'], 'confirmada')
+        self.assertIsNotNone(r['procesada'])
+
+    def test_rechazo_antiguo_no_bloquea_un_pago_nuevo(self):
+        self.crear('rechazada', 20, comprobante='ficticio.jpg')
+        self.assertIsNone(self.actual().data['solicitud'])
+
+    def test_rechazo_reciente_se_muestra_salvo_pago_posterior(self):
+        from Tiendas.models import PagoMembresia
+        # El pago del setUp es de antes del rechazo.
+        PagoMembresia.objects.filter(pk=self.pago.pk).update(creado=timezone.now() - datetime.timedelta(days=30))
+        self.crear('rechazada', 1, comprobante='ficticio.jpg')
+        self.assertEqual(self.actual().data['solicitud']['estado'], 'rechazada')
+        # Una activación manual posterior deja atrás el rechazo.
+        PagoMembresia.objects.create(tienda=self.ruta, membresia=self.mensual, fecha=timezone.localdate(),
+            origen='manual', monto=12000, registrado_por=self.root)
+        self.assertIsNone(self.actual().data['solicitud'])
+
+    def test_codigo_viejo_sin_usar_no_aparece_como_vencido(self):
+        s = self.crear('pendiente', 30)
+        self.assertIsNone(self.actual().data['solicitud'])
+        s.refresh_from_db(); self.assertEqual(s.estado, 'expirada')

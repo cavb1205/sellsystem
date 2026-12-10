@@ -1946,6 +1946,7 @@ def _datos_solicitud_pago(solicitud):
     return {
         'codigo': solicitud.codigo,
         'expira': solicitud.expira,
+        'procesada': solicitud.procesada,
         'tiene_comprobante': bool(solicitud.comprobante),
         'pre_activada_hasta': str(tm.pre_activada_hasta) if tm and tm.pre_activada_hasta else None,
         'acceso_temporal': bool(tm and not tm.vencida_manualmente and tm.estado == 'Pre-activada' and tm.pre_activada_hasta and fecha_operativa(tm.tienda) <= tm.pre_activada_hasta),
@@ -2028,9 +2029,35 @@ def solicitud_pago_actual(request, tienda_id):
         return Response({'solicitud': None}, status=status.HTTP_200_OK)
 
     _normalizar_solicitud_pago(solicitud)
-    if solicitud.estado not in ('pendiente', 'pendiente_confirmacion', 'procesando', 'pre_aprobada') and request.GET.get('incluir_ultima') != '1':
-        return Response({'solicitud': None}, status=status.HTTP_200_OK)
+    if solicitud.estado not in ('pendiente', 'pendiente_confirmacion', 'procesando', 'pre_aprobada'):
+        if request.GET.get('incluir_ultima') != '1' or not _resultado_reciente(solicitud):
+            return Response({'solicitud': None}, status=status.HTTP_200_OK)
     return Response({'solicitud': _datos_solicitud_pago(solicitud)}, status=status.HTTP_200_OK)
+
+
+# Cuánto tiempo se sigue mostrando el resultado de la última solicitud
+# (confirmada, rechazada, vencida) en la pantalla de membresía.
+RESULTADO_RECIENTE = datetime.timedelta(days=3)
+
+
+def _resultado_reciente(solicitud):
+    """Un resultado cerrado solo se muestra si es reciente y nada lo reemplazó.
+
+    Sin este límite la pantalla mostraba «Pago confirmado» de un pago de meses
+    atrás, y un rechazo antiguo dejaba deshabilitado el botón de pagar para
+    siempre aunque la ruta se hubiera activado después.
+    """
+    if solicitud.estado == 'expirada' and not solicitud.comprobante:
+        momento = solicitud.expira  # el código venció sin usarse
+    else:
+        momento = solicitud.procesada or solicitud.creada
+    if not momento or momento < timezone.now() - RESULTADO_RECIENTE:
+        return False
+    if solicitud.estado in ('confirmada', 'aprobada'):
+        return True
+    # Un pago posterior (p. ej. activación manual) deja atrás el rechazo o vencimiento.
+    return not PagoMembresia.objects.filter(
+        tienda_id=solicitud.tienda_id, estado='vigente', creado__gt=momento).exists()
 
 
 @api_view(['POST'])
