@@ -8,7 +8,8 @@ Hace lo siguiente:
 2. Detecta transiciones de retención y notifica al admin por Telegram:
    - Rutas que se bloquearon por impago (pasaron a Vencida).
    - Trials de 7 días que expiraron sin que pagaran.
-3. Marca como 'expirada' las solicitudes pre-activadas que llevan +3 días sin confirmar.
+3. Marca como 'expirada' las solicitudes pre-activadas que llevan +3 días sin confirmar
+   (contados desde que se subió el comprobante).
 4. Borra comprobantes de pago con más de 6 meses (la copia en Telegram permanece).
 5. Archiva rutas vencidas hace 90+ días (quita ruido; reversible, no borra datos).
 6. Envía un resumen diario del negocio por Telegram.
@@ -34,7 +35,7 @@ from Tiendas.alertas_operativas import (
 from Tiendas.models import (
     Membresia, PagoMembresia, SolicitudPago, Tienda, Tienda_Membresia,
 )
-from Tiendas.views import _actualizar_estados_membresias, _marcar_solicitud_expirada
+from Tiendas.views import _actualizar_estados_membresias, _marcar_solicitud_expirada, _solicitud_fuera_plazo, comprobantes_subidos_en
 from Trabajadores.models import Perfil
 
 # Días vencida tras los cuales una ruta se archiva automáticamente
@@ -126,15 +127,15 @@ class Command(BaseCommand):
                 n_trials += 1
         self.stdout.write(f'{n_trials} trial(es) expirado(s) sin convertir.')
 
-        # 3. Solicitudes pre-activadas sin confirmar (+3 días)
-        limite = timezone.now() - datetime.timedelta(days=3)
-        solicitudes_por_expirar = SolicitudPago.objects.filter(
+        # 3. Solicitudes pre-activadas sin confirmar (+3 días desde el comprobante)
+        solicitudes_en_revision = list(SolicitudPago.objects.filter(
             estado='pendiente_confirmacion',
-            creada__lt=limite,
-        ).select_related('tienda', 'membresia')
+        ).select_related('tienda', 'membresia'))
+        subidos = comprobantes_subidos_en(solicitudes_en_revision)
         expiradas = 0
-        for solicitud in solicitudes_por_expirar:
-            if _marcar_solicitud_expirada(solicitud):
+        for solicitud in solicitudes_en_revision:
+            tm = Tienda_Membresia.objects.select_related('tienda').filter(tienda_id=solicitud.tienda_id).first()
+            if _solicitud_fuera_plazo(solicitud, tm, subidos[solicitud.pk]) and _marcar_solicitud_expirada(solicitud):
                 expiradas += 1
         self.stdout.write(f'{expiradas} solicitud(es) marcada(s) como expiradas.')
 

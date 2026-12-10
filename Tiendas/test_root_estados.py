@@ -94,6 +94,8 @@ class RootEstadosTests(TestCase):
         s=self.antigua();anterior=snapshot(self.tm)
         self.tm.estado='Pre-activada';self.tm.pre_activada_hasta=timezone.localdate()+timedelta(days=1);self.tm.save()
         registrar_cambio(self.tm,anterior,'comprobante_recibido',self.admin,solicitud_codigo=s.codigo)
+        # El plazo de revisión cuenta desde el comprobante: aquí se recibió hace 5 días.
+        CambioSuscripcion.objects.filter(solicitud_codigo=s.codigo).update(fecha=timezone.now()-timedelta(days=5))
         _normalizar_solicitud_pago(s)
         self.tm.refresh_from_db();self.assertEqual(self.tm.estado,'Pendiente Pago');self.assertEqual(self.tm.version,2)
         self.assertTrue(CambioSuscripcion.objects.filter(accion='solicitud_expirada').exists())

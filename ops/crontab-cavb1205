@@ -1,1 +1,2 @@
 0 * * * * /home/cavb1205/sellsystem/ops/mantenimiento_membresias_cron.sh >> /home/cavb1205/mantenimiento_membresias.log 2>&1
+30 * * * * /home/cavb1205/sellsystem/sellsystem/ops/recordar_comprobantes_cron.sh >> /home/cavb1205/recordar_comprobantes.log 2>&1
