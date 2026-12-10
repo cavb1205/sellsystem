@@ -1377,6 +1377,7 @@ def cierre_resumen_movimientos(request, fecha, tienda_id=None):
     from Gastos.models import Gasto
     from Recaudos.models import Recaudo
     from Utilidades.models import Utilidad
+    from Tiendas.sin_registro import resumen_sin_registro
 
     try:
         fecha_obj = datetime.datetime.strptime(fecha, '%Y-%m-%d').date()
@@ -1457,6 +1458,8 @@ def cierre_resumen_movimientos(request, fecha, tienda_id=None):
         'fecha': fecha_data,
         'hoy': hoy_data,
         'validacion_cierre': validar_cierre(tienda, fecha_obj, request.user),
+        # Créditos con cuota ese día sin pago ni falla: el cierre pide confirmarlos.
+        'sin_registro': resumen_sin_registro(tienda, fecha_obj, hoy) if fecha_obj <= hoy else None,
     }, status=status.HTTP_200_OK)
 
 

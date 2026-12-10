@@ -1,5 +1,5 @@
 from django.urls import path
-from . import agente_api, agente_clientes, agente_informe, dashboard_datos, vista_rutas, agente_rentabilidad, agente_semana, reporte_cobranza, reporte_cosechas, reporte_mora, reporte_rentabilidad, views
+from . import agente_api, agente_clientes, agente_informe, dashboard_datos, sin_registro, vista_rutas, agente_rentabilidad, agente_semana, reporte_cobranza, reporte_cosechas, reporte_mora, reporte_rentabilidad, views
 from .orden_visita import recorrido_ruta
 from .suscripciones import vencer_suscripcion
 
@@ -33,6 +33,7 @@ urlpatterns = [
     path('reportes/mora/<str:fecha>/t/<str:tienda_id>/', reporte_mora.reporte_mora, name='reporte_mora'),
     path('reportes/cosechas/t/<str:tienda_id>/', reporte_cosechas.reporte_cosechas, name='reporte_cosechas'),
     path('reportes/mis-rutas/', vista_rutas.mis_rutas, name='mis_rutas'),
+    path('sin-registro/<str:fecha>/t/<str:tienda_id>/', sin_registro.sin_registro, name='sin_registro'),
     path('create/', views.post_tienda, name='create_tienda'),
     path('<int:pk>/update/', views.put_tienda, name='update_tienda'),
     path('<int:pk>/settings/', views.patch_tienda_settings, name='patch_tienda_settings'),
