@@ -19,7 +19,7 @@ from .permissions import usuario_es_administrador_tienda
 
 ESTADOS_HTTP = {
     'fecha_futura': 400, 'fecha_anterior_ruta': 400,
-    'solo_hoy_trabajador': 403,
+    'solo_hoy_trabajador': 403, 'pendientes_por_liquidar': 409,
 }
 
 
@@ -210,6 +210,15 @@ def validar_cierre(tienda, fecha, usuario):
                                       'verificacion': verificar_cierres(tienda, [existente])[existente.pk]}
         return bloquear('cierre_existente', 'Ya existe un cierre registrado para esta fecha.')
     if fecha == hoy:
+        # El cobrador no cierra mientras le queden clientes con cuota sin pago ni falla.
+        if not usuario_es_administrador_tienda(usuario, tienda.pk):
+            from Tiendas.sin_registro import creditos_sin_registro
+            faltan = len(creditos_sin_registro(tienda, fecha, hoy))
+            if faltan:
+                texto = 'falta 1 cliente' if faltan == 1 else f'faltan {faltan} clientes'
+                return {**bloquear('pendientes_por_liquidar',
+                    f'No puedes cerrar la caja: {texto} por liquidar hoy. Registra en Liquidar el pago '
+                    'o la falla de cada uno y vuelve a cerrar.'), 'pendientes_por_liquidar': faltan}
         return {**result, 'puede_registrar': True, 'codigo': 'dia_actual',
             'mensaje': 'Se registrará el saldo actual de caja.', 'saldo_a_registrar': str(tienda.caja_inicial)}
 
