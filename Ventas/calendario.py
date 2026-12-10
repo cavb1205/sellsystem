@@ -197,3 +197,51 @@ def datos_calendario_score(venta, registros, hoy):
         observaciones.append({'id': -n, 'venta_id': venta['id'], 'fecha_recaudo': fecha,
             'valor_recaudo': 1 if exitoso else 0, 'visita_blanco_id': None if exitoso else -1, 'es_renovacion': False})
     return perfil, observaciones
+
+
+def cronograma_venta(venta, consulta=None):
+    """Cuotas de un crédito semanal o mensual, una por una, para el detalle de la venta.
+
+    Cada cuota lleva su fecha, su valor, lo cubierto por los abonos (aplicados en orden,
+    de la más antigua a la más nueva, igual que el calendario) y la fecha del abono con
+    el que quedó completa. Solo lectura; None para créditos diarios.
+    """
+    if venta.plazo not in NO_DIARIOS:
+        return None
+    consulta = consulta or fecha_operativa(venta.tienda)
+    fechas = list(fechas_cuotas(venta.fecha_venta, venta.cuotas, venta.plazo, venta.calendario_version))
+    total = Decimal(str(venta.total_a_pagar())).quantize(CENTAVO, rounding=ROUND_HALF_UP)
+    cuotas = int(venta.cuotas)
+    acumulados = [(total * n / cuotas).quantize(CENTAVO, rounding=ROUND_HALF_UP) for n in range(1, cuotas + 1)]
+    abonos = list(venta.recaudo_set.filter(es_renovacion=False, valor_recaudo__gt=0, fecha_recaudo__lte=consulta)
+                  .order_by('fecha_recaudo', 'id').values_list('fecha_recaudo', 'valor_recaudo'))
+    abonado = min(total, sum((Decimal(str(v)) for _, v in abonos), Decimal('0')))
+    pagado = venta.estado_venta == 'Pagado'
+    if pagado:
+        abonado = total
+    # Fecha en que el acumulado de abonos alcanzó cada cuota.
+    completas, acumulado, i = [], Decimal('0'), 0
+    for fecha_abono, valor in abonos:
+        acumulado += Decimal(str(valor))
+        while i < cuotas and acumulado >= acumulados[i]:
+            completas.append(fecha_abono); i += 1
+    filas = []
+    for n, (fecha, hasta) in enumerate(zip(fechas, acumulados), start=1):
+        desde = acumulados[n - 2] if n > 1 else Decimal('0')
+        valor = hasta - desde
+        cubierto = max(Decimal('0'), min(valor, abonado - desde))
+        if cubierto >= valor:
+            estado = 'pagada'
+        elif fecha < consulta:
+            estado = 'vencida'
+        elif fecha == consulta:
+            estado = 'hoy'
+        else:
+            estado = 'parcial' if cubierto > 0 else 'pendiente'
+        filas.append({
+            'numero': n, 'fecha': fecha.isoformat(), 'valor': format(valor, '.2f'),
+            'abonado': format(cubierto, '.2f'), 'pendiente': format(valor - cubierto, '.2f'),
+            'estado': estado,
+            'pagada_el': completas[n - 1].isoformat() if estado == 'pagada' and n <= len(completas) else None,
+        })
+    return {'fecha_consulta': consulta.isoformat(), 'plazo': venta.plazo, 'cuotas': filas}
